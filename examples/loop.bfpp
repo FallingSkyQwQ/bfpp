@@ -1,0 +1,10 @@
+// loop.bfpp - break and continue
+$i = 0;
+# $i < 10 {
+    $i += 1;
+    ? $i % 2 == 0 { |; }
+    ? $i > 7 { ^; }
+    &putint($i);
+    ." ";
+}
+."\n";

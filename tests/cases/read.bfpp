@@ -1,0 +1,4 @@
+// read.bfpp - builtin integer input and character output
+$x = &readint();
+&putchar($x);
+."\n";

@@ -1,0 +1,16 @@
+// fib.bfpp - recursion, functions, globals and strings
+!fib($n) {
+    ? $n < 2 {
+        ~ $n;
+    } : {
+        ~ &fib($n - 1) + &fib($n - 2);
+    }
+}
+
+$i;
+# $i < 10 {
+    &putint(&fib($i));
+    ." ";
+    $i += 1;
+}
+."\n";

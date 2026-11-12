@@ -1,0 +1,7 @@
+// chars.bfpp - character literals and putchar
+$c = 'A';
+# $c <= 'Z' {
+    &putchar($c);
+    $c += 1;
+}
+."\n";
