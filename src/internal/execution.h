@@ -4,7 +4,8 @@
 #ifndef EXEC_MAX_BYTES
 #define EXEC_MAX_BYTES (64u * 1024u * 1024u)
 #endif
-enum { EX_GBINARY = OP__COUNT, EX_LBINARY };
+enum { EX_GADDI = OP__COUNT, EX_LADDI, EX_GLOADADD, EX_LLOADADD,
+       EX_GLTI, EX_LLTI, EX_GBINARY, EX_LBINARY };
 typedef struct {
     Insn *code;
     unsigned char *literal;
@@ -14,4 +15,5 @@ typedef struct {
 ExecutionPlan execution_prepare(Program *program);
 void execution_destroy(ExecutionPlan *plan, Program *program);
 int execution_binary(int op);
+int execution_eval_binary(int value, int rhs, int op, int line);
 #endif

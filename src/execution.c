@@ -30,8 +30,17 @@ ExecutionPlan execution_prepare(Program *p)
             if ((in->op == OP_LOADG || in->op == OP_LOADL) && in[1].op == OP_PUSH && execution_binary(in[2].op)) {
                 int store = i + 3 < p->ncode && in[3].a == in->a &&
                             in[3].op == (in->op == OP_LOADG ? OP_STOREG : OP_STOREL);
-                plan.code[i].op = in->op == OP_LOADG ? EX_GBINARY : EX_LBINARY;
-                plan.code[i].b = (in[1].a & 255) | (in[2].op << 8) | (store << 16);
+                if (in[2].op == OP_VADD || in[2].op == OP_VSUB) {
+                    int local = in->op == OP_LOADL;
+                    plan.code[i].op = store ? (local ? EX_LADDI : EX_GADDI) : (local ? EX_LLOADADD : EX_GLOADADD);
+                    plan.code[i].b = in[2].op == OP_VSUB ? -(in[1].a & 255) : (in[1].a & 255);
+                } else if (in[2].op == OP_CLT && !store) {
+                    plan.code[i].op = in->op == OP_LOADG ? EX_GLTI : EX_LLTI;
+                    plan.code[i].b = in[1].a & 255;
+                } else {
+                    plan.code[i].op = in->op == OP_LOADG ? EX_GBINARY : EX_LBINARY;
+                    plan.code[i].b = (in[1].a & 255) | (in[2].op << 8) | (store << 16);
+                }
             }
         }
     }
@@ -61,4 +70,24 @@ void execution_destroy(ExecutionPlan *plan, Program *p)
     if (plan->code != p->code) free(plan->code);
     free(plan->literal); free(plan->literalEnd);
     memset(plan, 0, sizeof(*plan));
+}
+
+/* Rare immediate operations stay out of the interpreter's large hot switch. */
+int execution_eval_binary(int value, int rhs, int op, int line)
+{
+    switch (op) {
+    case OP_VADD: return value + rhs;
+    case OP_VSUB: return value - rhs;
+    case OP_VMUL: return value * rhs;
+    case OP_VDIV: case OP_VMOD:
+        if (!rhs) runtime_error(line, op == OP_VDIV ? "division by zero" : "division by zero (modulo)");
+        return op == OP_VDIV ? value / rhs : value % rhs;
+    case OP_CEQ: return value == rhs;
+    case OP_CNE: return value != rhs;
+    case OP_CLT: return value < rhs;
+    case OP_CLE: return value <= rhs;
+    case OP_CGT: return value > rhs;
+    case OP_CGE: return value >= rhs;
+    default: runtime_error(line, "invalid execution instruction");
+    }
 }
