@@ -749,6 +749,30 @@ $word62[256];
     }
     $i=0; $ihigh=0; $rowlow; $rowhigh; $character;
     $column; $cost; $vlow; $vhigh; $otherlow; $otherhigh;
+    // Every prefix distance is <= max(m,n). For n<=254, even +1 fits uint8.
+    // This executes the same recurrence and row copies; no DP cells are skipped.
+    ? !$nhigh && $nlow<255 {
+        # $i<$nlow {
+            $curr_low[0]=$i+1; $character=$long[$i]; $j=0;
+            # $j<$m {
+                $column=$j+1; $cost=$short[$j]!=$character;
+                $vlow=$prev_low[$column]+1;
+                $otherlow=$curr_low[$j]+1;
+                ? $otherlow<$vlow { $vlow=$otherlow; }
+                $otherlow=$prev_low[$j]+$cost;
+                ? $otherlow<$vlow { $vlow=$otherlow; }
+                $curr_low[$column]=$vlow; $j+=1;
+            }
+            $j=0;
+            # 1 {
+                $prev_low[$j]=$curr_low[$j];
+                ? $j==$m { ^; }
+                $j+=1;
+            }
+            $i+=1;
+        }
+        $out_high=0; ~ $prev_low[$m];
+    }
     # $ihigh<$nhigh || ($ihigh==$nhigh && $i<$nlow) {
         $rowlow=$i+1; $rowhigh=$ihigh+($rowlow==0);
         $curr_low[0]=$rowlow; $curr_high[0]=$rowhigh;
