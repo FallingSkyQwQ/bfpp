@@ -42,25 +42,25 @@ static void scope_rehash(Scope *s, int nbuckets)
     }
 }
 
-Sym *scope_find_here(Scope *s, const char *name)
+static Sym *scope_find_hash(Scope *s, const char *name, uint32_t hash)
 {
-    uint32_t hash = name_hash(name);
     int i;
-    if (!s->nbuckets)
-        return NULL;
-    for (i = s->buckets[hash & (uint32_t)(s->nbuckets - 1)];
-         i >= 0; i = s->items[i].next)
+    if (!s->nbuckets) return NULL;
+    for (i = s->buckets[hash & (uint32_t)(s->nbuckets - 1)]; i >= 0; i = s->items[i].next)
         if (s->items[i].hash == hash && strcmp(s->items[i].name, name) == 0)
             return &s->items[i];
     return NULL;
 }
-
+Sym *scope_find_here(Scope *s, const char *name)
+{
+    return scope_find_hash(s, name, name_hash(name));
+}
 Sym *scope_find(Scope *s, const char *name)
 {
+    uint32_t hash = name_hash(name);
     for (; s; s = s->parent) {
-        Sym *x = scope_find_here(s, name);
-        if (x)
-            return x;
+        Sym *x = scope_find_hash(s, name, hash);
+        if (x) return x;
     }
     return NULL;
 }

@@ -68,9 +68,10 @@ static void put_u32(FILE *f, uint32_t v)
     (void)fwrite(b, 1, 4, f);
 }
 
-static void put_i32(FILE *f, int32_t v)
+static void encode_u32(unsigned char *p, uint32_t v)
 {
-    put_u32(f, (uint32_t)v);
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
 }
 
 void save_bfc(Program *cg, const char *path)
@@ -103,12 +104,22 @@ void save_bfc(Program *cg, const char *path)
         put_u32(f, (uint32_t)fn->entry);
     }
 
-    for (i = 0; i < cg->ncode; i++) {
-        unsigned char op = cg->code[i].op;
-        (void)fwrite(&op, 1, 1, f);
-        put_i32(f, cg->code[i].a);
-        put_i32(f, cg->code[i].b);
-        put_i32(f, cg->code[i].line);
+    {
+        unsigned char block[13 * 2048];
+        for (i = 0; i < cg->ncode;) {
+            int j, n = cg->ncode - i;
+            if (n > 2048) n = 2048;
+            for (j = 0; j < n; j++) {
+                Insn *in = &cg->code[i + j];
+                unsigned char *p = block + 13 * j;
+                p[0] = in->op;
+                encode_u32(p + 1, (uint32_t)in->a);
+                encode_u32(p + 5, (uint32_t)in->b);
+                encode_u32(p + 9, (uint32_t)in->line);
+            }
+            (void)fwrite(block, 13, (size_t)n, f);
+            i += n;
+        }
     }
 
     failed = ferror(f);
@@ -126,13 +137,27 @@ void save_bfc(Program *cg, const char *path)
 typedef struct {
     FILE *f;
     const char *path;
+    unsigned char data[32768];
+    size_t pos, length;
 } Reader;
 
 static int rd_bytes(Reader *r, void *buf, size_t n)
 {
-    if (fread(buf, 1, n, r->f) != n) {
-        fprintf(stderr, "bfpp: '%s' is truncated or invalid\n", r->path);
-        exit(1);
+    unsigned char *out = buf;
+    while (n) {
+        size_t available = r->length - r->pos;
+        if (!available) {
+            r->length = fread(r->data, 1, sizeof(r->data), r->f);
+            r->pos = 0;
+            available = r->length;
+            if (!available) {
+                fprintf(stderr, "bfpp: '%s' is truncated or invalid\n", r->path);
+                exit(1);
+            }
+        }
+        if (available > n) available = n;
+        memcpy(out, r->data + r->pos, available);
+        out += available; r->pos += available; n -= available;
     }
     return 1;
 }
@@ -218,6 +243,7 @@ Program *load_bfc(const char *path)
 
     r.f = fopen(path, "rb");
     r.path = path;
+    r.pos = r.length = 0;
     if (!r.f) {
         fprintf(stderr, "bfpp: cannot open '%s': %s\n", path, strerror(errno));
         exit(1);
@@ -256,6 +282,7 @@ Program *load_bfc(const char *path)
             invalid_bfc(path, "truncated payload");
         if (fseek(r.f, 20, SEEK_SET) != 0)
             invalid_bfc(path, "cannot seek payload");
+        r.pos = r.length = 0;
     }
 
     cg = xcalloc(1, sizeof(*cg));
@@ -300,7 +327,7 @@ Program *load_bfc(const char *path)
         cg->code[i].line = rd_i32(&r);
     }
 
-    if (fgetc(r.f) != EOF || ferror(r.f))
+    if (r.pos != r.length || fgetc(r.f) != EOF || ferror(r.f))
         invalid_bfc(path, "trailing data or read error");
     fclose(r.f);
     validate_bfc(cg, path);

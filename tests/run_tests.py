@@ -454,6 +454,55 @@ class Regression(unittest.TestCase):
             p.write_bytes(bytecode([(op, 0, 0, 1), (0, 0, 0, 1)]))
             self.failure(self.call("exec", p), 2, b"value stack underflow")
 
+    def test_differential_control_arrays_and_calls(self):
+        rng = random.Random(7134096)
+        for case in range(24):
+            initial, increment, count = rng.randrange(256), rng.randrange(256), rng.randrange(1, 24)
+            source = f"""!f($n) {{ $a[4]; $a[1]=$n; ~ ($a[1]*3+7)%251; }}
+                $x={initial}; $a[4]; @ $i=0 -> {count} {{
+                    ? $i%2 {{ $x=&f($x); }} : {{ $x+={increment}; }}
+                    $a[$i%4]=$x; &putchar($a[$i%4]);
+                }} &putint($x);"""
+            x, expected = initial, bytearray()
+            for j in range(count):
+                x = (((x * 3) % 256 + 7) % 256) % 251 if j % 2 else (x + increment) % 256
+                expected.append(x)
+            expected.extend(str(x).encode())
+            p = self.source(source)
+            bfc = self.dir / "differential.bfc"
+            self.success(self.call("build", p, "-o", bfc))
+            for cmd, path in (("run", p), ("exec", bfc)):
+                for flags in (("--no-jit",), ("--jit",), ("--no-jit", "--max-steps=100000")):
+                    with self.subTest(case=case, cmd=cmd, flags=flags):
+                        self.success(self.call(cmd, path, *flags), bytes(expected))
+
+    def test_output_internal_entry_and_native_errors(self):
+        p = self.dir / "entries.bfc"
+        # Jump directly into a cached literal, including binary bytes.
+        p.write_bytes(bytecode([(31, 3, 0, 1), (38, 65, 0, 2), (38, 66, 0, 2)] +
+                              [(38, i % 256, 0, 3) for i in range(2050)] + [(0, 0, 0, 4)]))
+        for flags in (("--jit",), ("--no-jit",), ("--max-steps=3000",)):
+            self.success(self.call("exec", p, *flags), bytes(i % 256 for i in range(2050)))
+        for text, error in (("!f($x) { ~ &f($x); } &f(1);", b"overflow"),
+                            ('!f() { $a[40000]; ~ &f(); } &f();', b"memory exhausted"),
+                            ('!f($x) { ~ $x/0; } ."prefix"; &f(5);', b"division by zero")):
+            src = self.source(text)
+            results = [self.call("run", src, *flags) for flags in
+                       (("--no-jit",), ("--jit",), ("--no-jit", "--max-steps=1000000"))]
+            for r in results: self.failure(r, 2, error)
+            self.assertEqual(len({(r.stdout, r.stderr) for r in results}), 1)
+
+    def test_native_stack_peak_and_branch_entry(self):
+        p = self.dir / "peak.bfc"
+        # A block-wide guard must deopt before mutation and preserve the PUSH line.
+        prefix = [(7, 0, 0, 1)] * 8191
+        p.write_bytes(bytecode(prefix + [(10, 0, 0, 2), (7, 3, 0, 3),
+                                         (20, 0, 0, 4), (11, 0, 0, 5), (0, 0, 0, 6)], globals_=1))
+        for flags in (("--jit",), ("--no-jit",), ("--max-steps=10000",)):
+            r = self.call("exec", p, *flags)
+            self.failure(r, 2, b"value stack overflow")
+            self.assertIn(b":3: runtime error:", r.stderr)
+
 
 # Keep every original shell-test case separately visible in the portable suite.
 for name in ("hello", "fib", "fizzbuzz", "arrays", "loop", "chars", "bf-hello"):

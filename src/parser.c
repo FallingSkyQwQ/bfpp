@@ -1,4 +1,5 @@
 #include "bfpp/parser.h"
+#include "internal/arena.h"
 #include <stdarg.h>
 #include <stdlib.h>
 
@@ -19,18 +20,18 @@ static void vec_push(StmtVec *v, Stmt *s)
     v->v[v->n++] = s;
 }
 
-static Stmt *stmt_new(StmtKind k, int line)
+static Stmt *stmt_new(Parser *P, StmtKind k, int line)
 {
-    Stmt *s = xcalloc(1, sizeof(*s));
+    Stmt *s = arena_alloc(P->arena, sizeof(*s));
     s->kind = k;
     s->line = line;
     s->arraySize = -1;
     return s;
 }
 
-static Expr *expr_new(ExprKind k, int line)
+static Expr *expr_new(Parser *P, ExprKind k, int line)
 {
-    Expr *e = xcalloc(1, sizeof(*e));
+    Expr *e = arena_alloc(P->arena, sizeof(*e));
     e->kind = k;
     e->line = line;
     return e;
@@ -111,7 +112,7 @@ static Expr *parse_primary(Parser *P)
     Token *t = cur(P);
 
     if (t->type == T_INT || t->type == T_CHAR) {
-        Expr *e = expr_new(E_NUM, t->line);
+        Expr *e = expr_new(P, E_NUM, t->line);
         e->num = t->ival;
         advance(P);
         return e;
@@ -121,7 +122,7 @@ static Expr *parse_primary(Parser *P)
         Expr *e;
         advance(P);
         t = expect(P, T_IDENT, "variable name");
-        e = expr_new(E_VAR, t->line);
+        e = expr_new(P, E_VAR, t->line);
         e->name = take_text(t);
         if (match(P, T_LBRACK)) {
             e->a = parse_expr(P);
@@ -134,7 +135,7 @@ static Expr *parse_primary(Parser *P)
         Expr *e;
         advance(P);
         t = expect(P, T_IDENT, "function name");
-        e = expr_new(E_CALL, t->line);
+        e = expr_new(P, E_CALL, t->line);
         e->name = take_text(t);
         expect(P, T_LPAREN, "'('");
         if (!check(P, T_RPAREN)) {
@@ -164,13 +165,13 @@ static Expr *parse_primary(Parser *P)
 static Expr *parse_unary(Parser *P)
 {
     if (match(P, T_MINUS)) {
-        Expr *e = expr_new(E_UNARY, P->toks[P->pos - 1].line);
+        Expr *e = expr_new(P, E_UNARY, P->toks[P->pos - 1].line);
         e->op = OP_NEG;
         e->a = parse_unary(P);
         return e;
     }
     if (match(P, T_BANG)) {
-        Expr *e = expr_new(E_UNARY, P->toks[P->pos - 1].line);
+        Expr *e = expr_new(P, E_UNARY, P->toks[P->pos - 1].line);
         e->op = OP_NOT;
         e->a = parse_unary(P);
         return e;
@@ -189,7 +190,7 @@ static Expr *parse_mul(Parser *P)
         else if (t->type == T_PERCENT) op = OP_MOD;
         else break;
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = op;
         e->a = l;
         e->b = parse_unary(P);
@@ -208,7 +209,7 @@ static Expr *parse_add(Parser *P)
         else if (t->type == T_MINUS) op = OP_SUB;
         else break;
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = op;
         e->a = l;
         e->b = parse_mul(P);
@@ -229,7 +230,7 @@ static Expr *parse_rel(Parser *P)
         else if (t->type == T_GE) op = OP_GE;
         else break;
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = op;
         e->a = l;
         e->b = parse_add(P);
@@ -248,7 +249,7 @@ static Expr *parse_eq(Parser *P)
         else if (t->type == T_NE) op = OP_NE;
         else break;
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = op;
         e->a = l;
         e->b = parse_rel(P);
@@ -263,7 +264,7 @@ static Expr *parse_and(Parser *P)
     while (check(P, T_ANDAND)) {
         Token *t = cur(P);
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = OP_LAND;
         e->a = l;
         e->b = parse_eq(P);
@@ -278,7 +279,7 @@ static Expr *parse_expr(Parser *P)
     while (check(P, T_OROR)) {
         Token *t = cur(P);
         advance(P);
-        Expr *e = expr_new(E_BIN, t->line);
+        Expr *e = expr_new(P, E_BIN, t->line);
         e->op = OP_LOR;
         e->a = l;
         e->b = parse_and(P);
@@ -352,7 +353,7 @@ static Stmt *parse_bf_run(Parser *P)
         advance(P);
     }
     buf[len] = '\0';
-    Stmt *s = stmt_new(S_BF, line);
+    Stmt *s = stmt_new(P, S_BF, line);
     s->str = buf;
     s->slen = (int)len;
     return s;
@@ -361,7 +362,7 @@ static Stmt *parse_bf_run(Parser *P)
 static Stmt *parse_bf_loop(Parser *P)
 {
     int line = cur(P)->line;
-    Stmt *loop = stmt_new(S_BFLOOP, line);
+    Stmt *loop = stmt_new(P, S_BFLOOP, line);
     expect(P, T_LBRACK, "'['");
 
     while (!check(P, T_RBRACK)) {
@@ -382,7 +383,7 @@ static Stmt *parse_bf_loop(Parser *P)
 static Stmt *parse_block(Parser *P)
 {
     int line = cur(P)->line;
-    Stmt *b = stmt_new(S_BLOCK, line);
+    Stmt *b = stmt_new(P, S_BLOCK, line);
     expect(P, T_LBRACE, "'{'");
 
     while (!check(P, T_RBRACE)) {
@@ -405,7 +406,7 @@ static Stmt *parse_func(Parser *P)
 
     advance(P); /* '!' */
     nt = expect(P, T_IDENT, "function name");
-    f = stmt_new(S_FUNC, line);
+    f = stmt_new(P, S_FUNC, line);
     f->name = take_text(nt);
 
     expect(P, T_LPAREN, "'('");
@@ -440,7 +441,7 @@ static Stmt *parse_dollar_stmt(Parser *P)
         if (check(P, T_SEMI)) {
             advance(P);
             /* constant folding is done later by eval_const */
-            s = stmt_new(S_DECL, line);
+            s = stmt_new(P, S_DECL, line);
             s->name = take_text(nt);
             s->e1 = idx;
             s->arraySize = -2; /* marker: size expression in e1 */
@@ -448,7 +449,7 @@ static Stmt *parse_dollar_stmt(Parser *P)
         }
         if (!assign_op(cur(P)->type))
             parse_error(P, "expected assignment after array element");
-        s = stmt_new(S_ASSIGN, line);
+        s = stmt_new(P, S_ASSIGN, line);
         s->name = take_text(nt);
         s->op = assignment_kind(cur(P));
         advance(P);
@@ -460,7 +461,7 @@ static Stmt *parse_dollar_stmt(Parser *P)
 
     if (check(P, T_ASSIGN)) {
         advance(P);
-        s = stmt_new(S_DECL, line);
+        s = stmt_new(P, S_DECL, line);
         s->name = take_text(nt);
         s->hasInit = 1;
         s->e1 = parse_expr(P);
@@ -470,7 +471,7 @@ static Stmt *parse_dollar_stmt(Parser *P)
 
     if (check(P, T_PLUSEQ) || check(P, T_MINUSEQ) || check(P, T_STAREQ) ||
         check(P, T_SLASHEQ) || check(P, T_PERCENTEQ)) {
-        s = stmt_new(S_ASSIGN, line);
+        s = stmt_new(P, S_ASSIGN, line);
         s->name = take_text(nt);
         s->op = assignment_kind(cur(P));
         advance(P);
@@ -480,7 +481,7 @@ static Stmt *parse_dollar_stmt(Parser *P)
     }
 
     expect(P, T_SEMI, "';'");
-    s = stmt_new(S_DECL, line);
+    s = stmt_new(P, S_DECL, line);
     s->name = take_text(nt);
     return s;
 }
@@ -498,7 +499,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
         return parse_block(P);
 
     if (t->type == T_QUESTION) {
-        Stmt *s = stmt_new(S_IF, line);
+        Stmt *s = stmt_new(P, S_IF, line);
         advance(P);
         s->e1 = parse_expr(P);
         s->body = parse_block(P);
@@ -508,7 +509,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
     }
 
     if (t->type == T_HASH) {
-        Stmt *s = stmt_new(S_WHILE, line);
+        Stmt *s = stmt_new(P, S_WHILE, line);
         advance(P);
         s->e1 = parse_expr(P);
         s->body = parse_block(P);
@@ -516,7 +517,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
     }
 
     if (t->type == T_AT) {
-        Stmt *s = stmt_new(S_FOR, line);
+        Stmt *s = stmt_new(P, S_FOR, line);
         Token *nt;
         advance(P);
         expect(P, T_DOLLAR, "'$' before loop variable");
@@ -540,7 +541,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
     }
 
     if (t->type == T_TILDE) {
-        Stmt *s = stmt_new(S_RET, line);
+        Stmt *s = stmt_new(P, S_RET, line);
         advance(P);
         if (!check(P, T_SEMI))
             s->e1 = parse_expr(P);
@@ -549,14 +550,14 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
     }
 
     if (t->type == T_CARET) {
-        Stmt *s = stmt_new(S_BREAK, line);
+        Stmt *s = stmt_new(P, S_BREAK, line);
         advance(P);
         expect(P, T_SEMI, "';'");
         return s;
     }
 
     if (t->type == T_PIPE) {
-        Stmt *s = stmt_new(S_CONT, line);
+        Stmt *s = stmt_new(P, S_CONT, line);
         advance(P);
         expect(P, T_SEMI, "';'");
         return s;
@@ -566,7 +567,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
         return parse_dollar_stmt(P);
 
     if (t->type == T_DOT && tok_at(P, 1)->type == T_STR) {
-        Stmt *s = stmt_new(S_PRINT, line);
+        Stmt *s = stmt_new(P, S_PRINT, line);
         Token *st;
         advance(P);
         st = expect(P, T_STR, "string literal");
@@ -584,7 +585,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
 
     /* expression statement */
     {
-        Stmt *s = stmt_new(S_EXPR, line);
+        Stmt *s = stmt_new(P, S_EXPR, line);
         s->e1 = parse_expr(P);
         expect(P, T_SEMI, "';'");
         return s;
@@ -593,6 +594,8 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
 
 void parse_program(Parser *P, StmtVec *out)
 {
+    out->arena = xcalloc(1, sizeof(Arena));
+    P->arena = out->arena;
     while (!check(P, T_EOF)) {
         Stmt *s = parse_stmt(P, 1);
         if (s)

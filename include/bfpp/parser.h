@@ -8,6 +8,7 @@ typedef struct {
     Token *toks;
     int ntoks;
     int pos;
+    void *arena;
 } Parser;
 
 void parse_program(Parser *parser, StmtVec *program);

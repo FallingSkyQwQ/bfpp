@@ -37,6 +37,7 @@ typedef struct Stmt Stmt;
 typedef struct {
     Stmt **v;
     int n, cap;
+    void *arena; /* Root owns pooled nodes; nested vectors leave this NULL. */
 } StmtVec;
 
 struct Stmt {
