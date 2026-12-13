@@ -10,7 +10,7 @@
  *   !f($a, $b) { }        function definition
  *   ~ expr;               return
  *   &f(args)              function call
- *   .= "text";            print a string
+ *   ."text";             print a string
  *   expressions           + - * / %  == != < <= > >=  && || !  ( )
  *
  * Raw Brainfuck commands (+ - < > . , [ ]) keep their original meaning and
@@ -24,17 +24,27 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
 
 #define BFPP_VERSION "1.0.0"
 #define DEFAULT_TAPE 65536
 #define MAX_CELLS 65536
 #define MAX_VSTACK 8192
 #define MAX_CALLSTACK 8192
+#define MAX_SOURCE_BYTES (64u * 1024u * 1024u)
 
 static const char *g_file = "<input>";
 
@@ -110,7 +120,7 @@ static void lex_error(int line, int col, const char *fmt, ...)
 static void runtime_error(int line, const char *fmt, ...)
 {
     va_list ap;
-    fprintf(stderr, "runtime error at line %d: ", line);
+    fprintf(stderr, "%s:%d: runtime error: ", g_file, line);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -208,7 +218,7 @@ static char *lex_quoted(Lexer *L, char quote, int *outlen)
             case '"': v = '"'; break;
             case 'x': {
                 int h1 = L->src[L->pos + 1];
-                int h2 = L->src[L->pos + 2];
+                int h2 = h1 ? L->src[L->pos + 2] : 0;
                 if (hexval(h1) < 0 || hexval(h2) < 0)
                     lex_error(L->line, L->col, "invalid \\x escape");
                 v = hexval(h1) * 16 + hexval(h2);
@@ -1117,11 +1127,15 @@ typedef struct Sym {
     int arraySize;
     int offset;
     int isGlobal;
+    uint32_t hash;
+    int next;
 } Sym;
 
 typedef struct Scope {
     Sym *items;
     int n, cap;
+    int *buckets;
+    int nbuckets;
     struct Scope *parent;
     int isFunc;
 } Scope;
@@ -1192,11 +1206,49 @@ static Scope *scope_new(Scope *parent, int isFunc)
     return s;
 }
 
-static Sym *scope_find_here(Scope *s, const char *name)
+static void scope_free(Scope *s)
 {
     int i;
-    for (i = 0; i < s->n; i++)
-        if (strcmp(s->items[i].name, name) == 0)
+    for (i = 0; i < s->n; i++) free(s->items[i].name);
+    free(s->items);
+    free(s->buckets);
+    free(s);
+}
+
+static uint32_t name_hash(const char *name)
+{
+    uint32_t h = 2166136261u;
+    while (*name) {
+        h ^= (unsigned char)*name++;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void scope_rehash(Scope *s, int nbuckets)
+{
+    int i;
+    free(s->buckets);
+    s->buckets = xmalloc((size_t)nbuckets * sizeof(int));
+    s->nbuckets = nbuckets;
+    for (i = 0; i < nbuckets; i++)
+        s->buckets[i] = -1;
+    for (i = 0; i < s->n; i++) {
+        int bucket = (int)(s->items[i].hash & (uint32_t)(nbuckets - 1));
+        s->items[i].next = s->buckets[bucket];
+        s->buckets[bucket] = i;
+    }
+}
+
+static Sym *scope_find_here(Scope *s, const char *name)
+{
+    uint32_t hash = name_hash(name);
+    int i;
+    if (!s->nbuckets)
+        return NULL;
+    for (i = s->buckets[hash & (uint32_t)(s->nbuckets - 1)];
+         i >= 0; i = s->items[i].next)
+        if (s->items[i].hash == hash && strcmp(s->items[i].name, name) == 0)
             return &s->items[i];
     return NULL;
 }
@@ -1218,7 +1270,15 @@ static Sym *scope_add(Scope *s, const char *name, int isArray, int arraySize,
         s->cap = s->cap ? s->cap * 2 : 8;
         s->items = xrealloc(s->items, (size_t)s->cap * sizeof(Sym));
     }
-    Sym *x = &s->items[s->n++];
+    if (!s->nbuckets || s->n >= s->nbuckets * 3 / 4)
+        scope_rehash(s, s->nbuckets ? s->nbuckets * 2 : 16);
+    Sym *x = &s->items[s->n];
+    x->hash = name_hash(name);
+    {
+        int bucket = (int)(x->hash & (uint32_t)(s->nbuckets - 1));
+        x->next = s->buckets[bucket];
+        s->buckets[bucket] = s->n++;
+    }
     x->name = xstrdup(name);
     x->isArray = isArray;
     x->arraySize = arraySize;
@@ -1294,20 +1354,37 @@ static int eval_const_ex(Expr *e, long long *out, int wrap)
     case E_UNARY:
         if (!eval_const_ex(e->a, &a, wrap))
             return 0;
-        if (e->op == OP_NEG)
+        if (e->op == OP_NEG) {
+            if (!wrap && a == LLONG_MIN) return 0;
             *out = wrap ? ((-a) & 255) : -a;
-        else
+        } else {
             *out = !a;
+        }
         return 1;
     case E_BIN:
         if (!eval_const_ex(e->a, &a, wrap) || !eval_const_ex(e->b, &b, wrap))
             return 0;
         switch (e->op) {
-        case OP_ADD: *out = a + b; break;
-        case OP_SUB: *out = a - b; break;
-        case OP_MUL: *out = a * b; break;
-        case OP_DIV: if (b == 0) return 0; *out = a / b; break;
-        case OP_MOD: if (b == 0) return 0; *out = a % b; break;
+        case OP_ADD:
+            if (!wrap && ((b > 0 && a > LLONG_MAX - b) ||
+                          (b < 0 && a < LLONG_MIN - b))) return 0;
+            *out = a + b; break;
+        case OP_SUB:
+            if (!wrap && ((b < 0 && a > LLONG_MAX + b) ||
+                          (b > 0 && a < LLONG_MIN + b))) return 0;
+            *out = a - b; break;
+        case OP_MUL:
+            if (!wrap && ((a > 0 && b > 0 && a > LLONG_MAX / b) ||
+                          (a > 0 && b < 0 && b < LLONG_MIN / a) ||
+                          (a < 0 && b > 0 && a < LLONG_MIN / b) ||
+                          (a < 0 && b < 0 && a < LLONG_MAX / b))) return 0;
+            *out = a * b; break;
+        case OP_DIV:
+            if (b == 0 || (a == LLONG_MIN && b == -1)) return 0;
+            *out = a / b; break;
+        case OP_MOD:
+            if (b == 0 || (a == LLONG_MIN && b == -1)) return 0;
+            *out = a % b; break;
         case OP_EQ: *out = (a == b); break;
         case OP_NE: *out = (a != b); break;
         case OP_LT: *out = (a < b); break;
@@ -1496,11 +1573,15 @@ static void compile_bf_string(CG *cg, const char *s, int line)
                 d += (s[i] == '+') ? 1 : -1;
                 i++;
             }
-            cg_emit(cg, OP_TADD, d, 0, line);
+            d &= 255;
+            if (d || !cg->opt)
+                cg_emit(cg, OP_TADD, d, 0, line);
         } else if (s[i] == '>' || s[i] == '<') {
             int d = 0;
-            while (s[i] == '>' || s[i] == '<') {
-                d += (s[i] == '>') ? 1 : -1;
+            char dir = s[i];
+            /* Only combine monotonic runs: >< must still check the edge. */
+            while (s[i] == dir) {
+                d += (dir == '>') ? 1 : -1;
                 i++;
             }
             cg_emit(cg, OP_TSHIFT, d, 0, line);
@@ -1533,8 +1614,8 @@ static int bf_fac_add(int *offs, int *facs, int *cnt, int off, int delta)
     return 1;
 }
 
-static void bf_analyze_stmt(Stmt *st, int *pos, int *offs, int *facs, int *cnt,
-                            int *ok)
+static void bf_analyze_stmt(Stmt *st, int *pos, int *lo, int *hi,
+                            int *offs, int *facs, int *cnt, int *ok)
 {
     int i;
     if (!*ok)
@@ -1551,8 +1632,8 @@ static void bf_analyze_stmt(Stmt *st, int *pos, int *offs, int *facs, int *cnt,
         switch (st->str[i]) {
         case '+': *ok = bf_fac_add(offs, facs, cnt, *pos, 1); break;
         case '-': *ok = bf_fac_add(offs, facs, cnt, *pos, -1); break;
-        case '>': (*pos)++; break;
-        case '<': (*pos)--; break;
+        case '>': (*pos)++; if (*pos > *hi) *hi = *pos; break;
+        case '<': (*pos)--; if (*pos < *lo) *lo = *pos; break;
         default: *ok = 0; break;
         }
     }
@@ -1563,21 +1644,37 @@ static void compile_bf_list(CG *cg, StmtVec *list);
 static void compile_bf_loop(CG *cg, Stmt *s)
 {
     int offs[128], facs[128], cnt = 0, pos = 0, ok = 1;
-    int i, f0 = 0;
+    int i, f0 = 0, lo = 0, hi = 0;
 
     if (cg->opt) {
         for (i = 0; i < s->list.n; i++)
-            bf_analyze_stmt(s->list.v[i], &pos, offs, facs, &cnt, &ok);
+            bf_analyze_stmt(s->list.v[i], &pos, &lo, &hi, offs, facs, &cnt, &ok);
         if (ok && pos == 0) {
             for (i = 0; i < cnt; i++)
                 if (offs[i] == 0)
                     f0 = facs[i];
-            if ((f0 & 255) == 1 || (f0 & 255) == 255) {
+            if (f0 & 1) {
+                int inverse, jz = -1;
+                /* An odd increment is invertible modulo 256. The number of
+                 * iterations is -cell * inverse, including [+] transfers. */
+                for (inverse = 1; inverse < 256; inverse += 2)
+                    if (((f0 & 255) * inverse & 255) == 1)
+                        break;
+                if (lo || hi) {
+                    jz = cg_emit(cg, OP_TJZ, 0, 0, s->line);
+                    /* Preserve bounds checks for every visited cell, even
+                     * cells whose net coefficient cancels to zero. */
+                    if (lo) cg_emit(cg, OP_TSHIFT, lo, 0, s->line);
+                    cg_emit(cg, OP_TSHIFT, hi - lo, 0, s->line);
+                    if (hi) cg_emit(cg, OP_TSHIFT, -hi, 0, s->line);
+                }
                 for (i = 0; i < cnt; i++) {
-                    if (offs[i] != 0 && (facs[i] & 255) != 0)
-                        cg_emit(cg, OP_TMULADD, offs[i], facs[i], s->line);
+                    int factor = (-inverse * (facs[i] & 255)) & 255;
+                    if (offs[i] != 0 && factor)
+                        cg_emit(cg, OP_TMULADD, offs[i], factor, s->line);
                 }
                 cg_emit(cg, OP_TSET, 0, 0, s->line);
+                if (jz >= 0) cg->code[jz].a = cg->ncode;
                 return;
             }
         }
@@ -1615,6 +1712,7 @@ static void compile_block(CG *cg, Stmt *block)
         for (i = 0; i < block->list.n; i++)
             compile_stmt(cg, block->list.v[i]);
     }
+    scope_free(cg->scope);
     cg->scope = outer;
 }
 
@@ -1774,6 +1872,8 @@ static void compile_stmt(CG *cg, Stmt *s)
             for (i = 0; i < ctx.conts.n; i++)
                 cg->code[ctx.conts.v[i]].a = start;
         }
+        free(ctx.breaks.v);
+        free(ctx.conts.v);
         break;
     }
 
@@ -1821,6 +1921,9 @@ static void compile_stmt(CG *cg, Stmt *s)
             for (i = 0; i < ctx.breaks.n; i++)
                 cg->code[ctx.breaks.v[i]].a = cg->ncode;
         }
+        free(ctx.breaks.v);
+        free(ctx.conts.v);
+        scope_free(cg->scope);
         cg->scope = outer;
         break;
     }
@@ -1950,6 +2053,8 @@ static void compile_func(CG *cg, int idx)
     Scope *fs;
     int i;
 
+    if (def->nparams > MAX_CELLS)
+        compile_error(def->line, "function parameters exceed %d cells", MAX_CELLS);
     f->entry = cg->ncode;
     fs = scope_new(cg->globals, 1);
     cg->scope = fs;
@@ -1971,6 +2076,7 @@ static void compile_func(CG *cg, int idx)
     cg_emit(cg, OP_RET, 0, 0, def->line);
 
     f->frameSize = cg->localSlots;
+    scope_free(fs);
     cg->scope = cg->globals;
     cg->inFunc = 0;
     cg->localSlots = 0;
@@ -1998,6 +2104,8 @@ static CG *compile_program(StmtVec *prog, int opt)
     for (i = 0; i < cg->nfuncs; i++)
         compile_func(cg, i);
 
+    scope_free(cg->globals);
+    cg->globals = cg->scope = NULL;
     return cg;
 }
 
@@ -2049,11 +2157,11 @@ static int read_int_builtin(void)
         c = getchar();
     }
     while (c != EOF && isdigit((unsigned char)c)) {
-        v = v * 10 + (c - '0');
-        if (v > 100000000) v = 100000000;
+        v = (v * 10 + (c - '0')) & 255;
         any = 1;
         c = getchar();
     }
+    if (c != EOF) ungetc(c, stdin);
     if (!any)
         return 0;
     return (uint8_t)(v * sign);
@@ -2105,11 +2213,47 @@ static const char *op_name(int op)
     }
 }
 
-static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
+/* Execution-only superinstructions. Disk bytecode and jump indices stay v1.
+ * Only the first instruction is replaced; jumps into a sequence's interior
+ * therefore retain their original behavior. Tracing and limits use plain code. */
+enum {
+    VM_GADDI = OP__COUNT, VM_LADDI, VM_GLOADADD, VM_LLOADADD
+};
+
+static Insn *vm_prepare(CG *cg)
+{
+    Insn *code = cg->code;
+    int i;
+    for (i = 0; i + 2 < cg->ncode; i++) {
+        Insn *a = &cg->code[i], *b = a + 1, *c = a + 2;
+        int op, delta;
+        if ((a->op != OP_LOADG && a->op != OP_LOADL) ||
+            b->op != OP_PUSH || (c->op != OP_VADD && c->op != OP_VSUB))
+            continue;
+        delta = b->a & 255;
+        if (c->op == OP_VSUB) delta = -delta;
+        op = a->op == OP_LOADG ? VM_GLOADADD : VM_LLOADADD;
+        if (i + 3 < cg->ncode && a[3].a == a->a &&
+            a[3].op == (a->op == OP_LOADG ? OP_STOREG : OP_STOREL))
+            op = a->op == OP_LOADG ? VM_GADDI : VM_LADDI;
+        if (code == cg->code) {
+            code = xmalloc((size_t)cg->ncode * sizeof(Insn));
+            memcpy(code, cg->code, (size_t)cg->ncode * sizeof(Insn));
+        }
+        code[i].op = (uint8_t)op;
+        code[i].b = delta;
+    }
+    return code;
+}
+
+static long long vm_run(CG *cg, int tapeSize, int trace, long long maxSteps,
+                        int stats)
 {
     VM vm;
     int pc = 0;
     long long steps = 0;
+    int countSteps = maxSteps != 0 || stats;
+    Insn *code = !trace && !maxSteps ? vm_prepare(cg) : cg->code;
 
     memset(&vm, 0, sizeof(vm));
     vm.tape = xcalloc((size_t)tapeSize, 1);
@@ -2126,33 +2270,44 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
         Insn in;
         if (pc < 0 || pc >= cg->ncode)
             runtime_error(0, "program counter out of range");
-        in = cg->code[pc];
+        in = code[pc];
 
         if (trace)
             fprintf(stderr, "%04d %-8s a=%-5d b=%-5d dp=%-6d cell=%u sp=%d\n",
                     pc, op_name(in.op), in.a, in.b, vm.dp, vm.tape[vm.dp], vm.sp);
 
-        if (maxSteps && ++steps > maxSteps)
-            runtime_error(in.line, "step limit exceeded (%lld)", maxSteps);
+        if (countSteps) {
+            if (maxSteps && steps >= maxSteps)
+                runtime_error(in.line, "step limit exceeded (%lld)", maxSteps);
+            steps++;
+        }
 
         switch (in.op) {
         case OP_HALT:
-            fflush(stdout);
-            return;
+            if (ferror(stdout) || fflush(stdout) == EOF)
+                runtime_error(in.line, "cannot write stdout");
+            free(vm.tape);
+            free(vm.vars);
+            free(vm.vstk);
+            free(vm.cstk);
+            if (code != cg->code) free(code);
+            return steps;
 
         case OP_TADD:
-            vm.tape[vm.dp] = (uint8_t)(vm.tape[vm.dp] + in.a);
+            vm.tape[vm.dp] = (uint8_t)(vm.tape[vm.dp] + (in.a & 255));
             pc++;
             break;
 
-        case OP_TSHIFT:
-            vm.dp += in.a;
-            if (vm.dp < 0 || vm.dp >= vm.tapeSize)
+        case OP_TSHIFT: {
+            int64_t dst = (int64_t)vm.dp + in.a;
+            if (dst < 0 || dst >= vm.tapeSize)
                 runtime_error(in.line,
-                              "data pointer out of bounds (dp=%d, tape=%d)",
-                              vm.dp, vm.tapeSize);
+                              "data pointer out of bounds (dp=%lld, tape=%d)",
+                              (long long)dst, vm.tapeSize);
+            vm.dp = (int)dst;
             pc++;
             break;
+        }
 
         case OP_TSET:
             vm.tape[vm.dp] = (uint8_t)in.a;
@@ -2160,12 +2315,12 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
             break;
 
         case OP_TMULADD: {
-            int dst = vm.dp + in.a;
+            int64_t dst = (int64_t)vm.dp + in.a;
             if (dst < 0 || dst >= vm.tapeSize)
                 runtime_error(in.line,
-                              "data pointer out of bounds (dp=%d, tape=%d)",
-                              dst, vm.tapeSize);
-            vm.tape[dst] = (uint8_t)(vm.tape[dst] + vm.tape[vm.dp] * in.b);
+                              "data pointer out of bounds (dp=%lld, tape=%d)",
+                              (long long)dst, vm.tapeSize);
+            vm.tape[dst] = (uint8_t)(vm.tape[dst] + vm.tape[vm.dp] * (in.b & 255));
             pc++;
             break;
         }
@@ -2176,7 +2331,9 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
             break;
 
         case OP_IN: {
-            int c = getchar();
+            int c;
+            fflush(stdout);
+            c = getchar();
             vm.tape[vm.dp] = (c == EOF) ? 0 : (uint8_t)c;
             pc++;
             break;
@@ -2198,6 +2355,30 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
             (void)vm_pop(&vm, in.line);
             pc++;
             break;
+
+        case VM_GADDI: case VM_LADDI:
+        case VM_GLOADADD: case VM_LLOADADD: {
+            int local = in.op == VM_LADDI || in.op == VM_LLOADADD;
+            int store = in.op == VM_GADDI || in.op == VM_LADDI;
+            int addr = in.a + (local ? vm.fp : 0);
+            if (addr < (local ? vm.fp : 0) || addr >= MAX_CELLS)
+                runtime_error(in.line, "%s variable address out of range",
+                              local ? "local" : "global");
+            /* Preserve the two original PUSH operations' overflow checks. */
+            if (vm.sp >= MAX_VSTACK - 1)
+                runtime_error(code[pc + (vm.sp < MAX_VSTACK)].line,
+                              "value stack overflow");
+            if (store) {
+                vm.vars[addr] = (uint8_t)(vm.vars[addr] + in.b);
+                pc += 4;
+                if (stats) steps += 3;
+            } else {
+                vm_push(&vm, vm.vars[addr] + in.b, in.line);
+                pc += 3;
+                if (stats) steps += 2;
+            }
+            break;
+        }
 
         case OP_LOADG:
             if (in.a < 0 || in.a >= MAX_CELLS)
@@ -2284,87 +2465,138 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
         }
 
         case OP_VADD: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a + b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a + b) & 255;
             pc++;
             break;
         }
         case OP_VSUB: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a - b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a - b) & 255;
             pc++;
             break;
         }
         case OP_VMUL: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a * b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a * b) & 255;
             pc++;
             break;
         }
         case OP_VDIV: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            if (b == 0)
-                runtime_error(in.line, "division by zero");
-            vm_push(&vm, a / b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            if (!b) runtime_error(in.line, "division by zero");
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a / b) & 255;
             pc++;
             break;
         }
         case OP_VMOD: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            if (b == 0)
-                runtime_error(in.line, "division by zero (modulo)");
-            vm_push(&vm, a % b, in.line);
-            pc++;
-            break;
-        }
-        case OP_VNEG: {
-            int a = vm_pop(&vm, in.line);
-            vm_push(&vm, -a, in.line);
-            pc++;
-            break;
-        }
-        case OP_VNOT: {
-            int a = vm_pop(&vm, in.line);
-            vm_push(&vm, !a, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            if (!b) runtime_error(in.line, "division by zero (modulo)");
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a % b) & 255;
             pc++;
             break;
         }
         case OP_CEQ: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a == b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a == b) & 255;
             pc++;
             break;
         }
         case OP_CNE: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a != b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a != b) & 255;
             pc++;
             break;
         }
         case OP_CLT: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a < b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a < b) & 255;
             pc++;
             break;
         }
         case OP_CLE: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a <= b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a <= b) & 255;
             pc++;
             break;
         }
         case OP_CGT: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a > b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a > b) & 255;
             pc++;
             break;
         }
         case OP_CGE: {
-            int b = vm_pop(&vm, in.line), a = vm_pop(&vm, in.line);
-            vm_push(&vm, a >= b, in.line);
+            int a, b;
+            if (vm.sp < 2)
+                runtime_error(in.line, "value stack underflow");
+            b = vm.vstk[vm.sp - 1];
+            a = vm.vstk[vm.sp - 2];
+            vm.sp--;
+            vm.vstk[vm.sp - 1] = (a >= b) & 255;
             pc++;
             break;
         }
+        case OP_VNEG:
+            if (!vm.sp) runtime_error(in.line, "value stack underflow");
+            vm.vstk[vm.sp - 1] = (-vm.vstk[vm.sp - 1]) & 255;
+            pc++;
+            break;
+        case OP_VNOT:
+            if (!vm.sp) runtime_error(in.line, "value stack underflow");
+            vm.vstk[vm.sp - 1] = !vm.vstk[vm.sp - 1];
+            pc++;
+            break;
 
         case OP_JMP:
             pc = in.a;
@@ -2411,8 +2643,9 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
                     vm.vars[newFp + i] =
                         (uint8_t)vm.vstk[vm.sp - f->argc + i];
                 vm.sp -= f->argc;
-                for (i = f->argc; i < f->frameSize; i++)
-                    vm.vars[newFp + i] = 0;
+                if (f->frameSize > f->argc)
+                    memset(vm.vars + newFp + f->argc, 0,
+                           (size_t)(f->frameSize - f->argc));
                 vm.fp = newFp;
                 vm.frameTop = newFp + f->frameSize;
                 pc = f->entry;
@@ -2429,6 +2662,7 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
                 break;
             }
             case 1: /* readint */
+                fflush(stdout);
                 vm_push(&vm, read_int_builtin(), in.line);
                 break;
             case 2: /* putchar */
@@ -2436,7 +2670,9 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
                 vm_push(&vm, 0, in.line);
                 break;
             case 3: { /* getchar */
-                int c = getchar();
+                int c;
+                fflush(stdout);
+                c = getchar();
                 vm_push(&vm, (c == EOF) ? 0 : c, in.line);
                 break;
             }
@@ -2459,8 +2695,20 @@ static void vm_run(CG *cg, int tapeSize, int trace, long long maxSteps)
         }
 
         case OP_PRINTC:
-            putchar(in.a & 255);
-            pc++;
+            if (!trace && !maxSteps) {
+                unsigned char buf[1024];
+                int n = 0;
+                do {
+                    buf[n++] = (unsigned char)cg->code[pc++].a;
+                } while (n < (int)sizeof(buf) && pc < cg->ncode &&
+                         cg->code[pc].op == OP_PRINTC);
+                if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n)
+                    runtime_error(in.line, "cannot write stdout");
+                if (stats) steps += n - 1;
+            } else {
+                putchar(in.a & 255);
+                pc++;
+            }
             break;
 
         default:
@@ -2498,8 +2746,11 @@ static void put_i32(FILE *f, int32_t v)
 
 static void save_bfc(CG *cg, const char *path)
 {
-    FILE *f = fopen(path, "wb");
-    int i;
+    FILE *f = !strcmp(path, "-") ? stdout : fopen(path, "wb");
+    int i, failed;
+#ifdef _WIN32
+    if (f == stdout) _setmode(_fileno(stdout), _O_BINARY);
+#endif
 
     if (!f) {
         fprintf(stderr, "bfpp: cannot write '%s': %s\n", path, strerror(errno));
@@ -2533,12 +2784,16 @@ static void save_bfc(CG *cg, const char *path)
         put_i32(f, cg->code[i].line);
     }
 
-    if (ferror(f)) {
+    failed = ferror(f);
+    if (f == stdout) {
+        if (fflush(f) == EOF) failed = 1;
+    } else if (fclose(f) == EOF) {
+        failed = 1;
+    }
+    if (failed) {
         fprintf(stderr, "bfpp: write error on '%s'\n", path);
-        fclose(f);
         exit(1);
     }
-    fclose(f);
 }
 
 typedef struct {
@@ -2575,6 +2830,57 @@ static int32_t rd_i32(Reader *r)
     return (int32_t)rd_u32(r);
 }
 
+static void invalid_bfc(const char *path, const char *detail)
+{
+    fprintf(stderr, "bfpp: '%s' has invalid bytecode: %s\n", path, detail);
+    exit(1);
+}
+
+static void validate_bfc(CG *cg, const char *path)
+{
+    int i;
+    for (i = 0; i < cg->nfuncs; i++)
+        if (cg->funcs[i].entry < 0 || cg->funcs[i].entry >= cg->ncode)
+            invalid_bfc(path, "function entry out of range");
+    for (i = 0; i < cg->ncode; i++) {
+        Insn *in = &cg->code[i];
+        if (in->line < 0) invalid_bfc(path, "negative source line");
+        switch (in->op) {
+        case OP_JMP: case OP_JZ: case OP_JNZ: case OP_TJZ:
+            if (in->a < 0 || in->a >= cg->ncode)
+                invalid_bfc(path, "jump target out of range");
+            break;
+        case OP_CALL:
+            if (in->a < 0 || in->a >= cg->nfuncs)
+                invalid_bfc(path, "function index out of range");
+            break;
+        case OP_CALLBI:
+            if (in->a < 0 || in->a > 3)
+                invalid_bfc(path, "builtin id out of range");
+            break;
+        case OP_LOADG: case OP_STOREG:
+            if (in->a < 0 || in->a >= cg->globalSize)
+                invalid_bfc(path, "global address out of range");
+            break;
+        case OP_LOADGIDX: case OP_STOREGIDX:
+            if (in->a < 0 || in->a >= cg->globalSize || in->b <= 0 ||
+                in->b > cg->globalSize - in->a)
+                invalid_bfc(path, "global array out of range");
+            break;
+        case OP_LOADL: case OP_STOREL:
+            if (in->a < 0 || in->a >= MAX_CELLS)
+                invalid_bfc(path, "local address out of range");
+            break;
+        case OP_LOADLIDX: case OP_STORELIDX:
+            if (in->a < 0 || in->a >= MAX_CELLS || in->b <= 0 ||
+                in->b > MAX_CELLS - in->a)
+                invalid_bfc(path, "local array out of range");
+            break;
+        default: break;
+        }
+    }
+}
+
 static CG *load_bfc(const char *path)
 {
     Reader r;
@@ -2608,10 +2914,21 @@ static CG *load_bfc(const char *path)
     nfuncs = rd_u32(&r);
     ncode = rd_u32(&r);
 
-    if (globalSize > MAX_CELLS || nfuncs > 1000000 || ncode > 100000000) {
+    if (globalSize > MAX_CELLS || nfuncs > 1000000 ||
+        ncode == 0 || ncode > 100000000) {
         fprintf(stderr, "bfpp: '%s' has unreasonable header values\n", path);
         fclose(r.f);
         exit(1);
+    }
+
+    /* Check the minimum encoded size before allocating from untrusted counts. */
+    {
+        long size;
+        if (fseek(r.f, 0, SEEK_END) != 0 || (size = ftell(r.f)) < 20 ||
+            (uint64_t)nfuncs * 14 + (uint64_t)ncode * 13 > (uint64_t)size - 20)
+            invalid_bfc(path, "truncated payload");
+        if (fseek(r.f, 20, SEEK_SET) != 0)
+            invalid_bfc(path, "cannot seek payload");
     }
 
     cg = cg_new(1);
@@ -2624,6 +2941,8 @@ static CG *load_bfc(const char *path)
         char *name = xmalloc(len + 1);
         rd_bytes(&r, name, len);
         name[len] = '\0';
+        if (!len || memchr(name, '\0', len))
+            invalid_bfc(path, "invalid function name");
         cg->funcs[i].name = name;
         cg->funcs[i].argc = (int)rd_u32(&r);
         cg->funcs[i].frameSize = (int)rd_u32(&r);
@@ -2655,7 +2974,10 @@ static CG *load_bfc(const char *path)
         cg->code[i].line = rd_i32(&r);
     }
 
+    if (fgetc(r.f) != EOF || ferror(r.f))
+        invalid_bfc(path, "trailing data or read error");
     fclose(r.f);
+    validate_bfc(cg, path);
     return cg;
 }
 
@@ -2705,34 +3027,46 @@ static void disassemble(CG *cg)
 
 static char *read_file(const char *path)
 {
-    FILE *f = fopen(path, "rb");
-    long n;
+    FILE *f = !strcmp(path, "-") ? stdin : fopen(path, "rb");
+    size_t n = 0, cap = 8192;
     char *buf;
-
     if (!f) {
         fprintf(stderr, "bfpp: cannot open '%s': %s\n", path, strerror(errno));
         exit(1);
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fprintf(stderr, "bfpp: cannot seek '%s'\n", path);
-        fclose(f);
-        exit(1);
+#ifdef _WIN32
+    if (f == stdin) _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    buf = xmalloc(cap + 1);
+    for (;;) {
+        size_t got = fread(buf + n, 1, cap - n, f);
+        n += got;
+        if (ferror(f)) {
+            fprintf(stderr, "bfpp: read error on '%s'\n", path);
+            exit(1);
+        }
+        if (feof(f)) break;
+        if (n == cap) {
+            if (cap >= MAX_SOURCE_BYTES) {
+                /* Exactly 64 MiB is allowed, but not a byte more. */
+                int extra = fgetc(f);
+                if (extra == EOF && !ferror(f)) break;
+                fprintf(stderr, "bfpp: source exceeds %u bytes\n", MAX_SOURCE_BYTES);
+                exit(1);
+            }
+            cap *= 2;
+            buf = xrealloc(buf, cap + 1);
+        }
     }
-    n = ftell(f);
-    if (n < 0) {
-        fprintf(stderr, "bfpp: cannot read '%s'\n", path);
-        fclose(f);
-        exit(1);
-    }
-    rewind(f);
-    buf = xmalloc((size_t)n + 1);
-    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
-        fprintf(stderr, "bfpp: read error on '%s'\n", path);
-        fclose(f);
-        exit(1);
+    if (f != stdin) fclose(f);
+    if (memchr(buf, '\0', n))
+        compile_error(1, "NUL byte in source (use \\0 inside a string literal)");
+    if (n >= 3 && (unsigned char)buf[0] == 0xef &&
+        (unsigned char)buf[1] == 0xbb && (unsigned char)buf[2] == 0xbf) {
+        n -= 3;
+        memmove(buf, buf + 3, n);
     }
     buf[n] = '\0';
-    fclose(f);
     return buf;
 }
 
@@ -2775,170 +3109,228 @@ static CG *compile_file(const char *path, int opt)
     parse_program(&P, &prog);
 
     cg = compile_program(&prog, opt);
+    free(src);
+    free(L.toks);
     return cg;
+}
+
+static int same_file(const char *a, const char *b)
+{
+    if (!strcmp(a, b)) return 1;
+#ifdef _WIN32
+    HANDLE ha = CreateFileA(a, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hb = CreateFileA(b, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    BY_HANDLE_FILE_INFORMATION ia, ib;
+    int same = ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE &&
+               GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib) &&
+               ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+               ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+    if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+    if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+    return same;
+#else
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
+}
+
+static double now_seconds(void)
+{
+    struct timespec ts;
+#ifdef _WIN32
+    LARGE_INTEGER counter, frequency;
+    if (QueryPerformanceFrequency(&frequency) && QueryPerformanceCounter(&counter))
+        return (double)counter.QuadPart / (double)frequency.QuadPart;
+#elif defined(CLOCK_MONOTONIC)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
+#endif
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000.0;
 }
 
 static void usage(FILE *out)
 {
     fprintf(out, "bfpp %s - Brainfuck++ compiler and bytecode VM\n\n",
             BFPP_VERSION);
-    fprintf(out, "usage:\n");
-    fprintf(out, "  bfpp run <file.bfpp> [-t] [--tape N] [--max-steps N] [-O0]\n");
-    fprintf(out, "  bfpp build <file.bfpp> [-o out.bfc] [-O0]\n");
-    fprintf(out, "  bfpp exec <file.bfc> [-t] [--tape N] [--max-steps N]\n");
-    fprintf(out, "  bfpp disasm <file.bfpp|file.bfc>\n");
-    fprintf(out, "  bfpp -h | --help | -v | --version\n\n");
-    fprintf(out, "options:\n");
-    fprintf(out, "  -t            trace executed instructions to stderr\n");
-    fprintf(out, "  --tape N      tape size in cells (default %d)\n", DEFAULT_TAPE);
-    fprintf(out, "  --max-steps N stop after N instructions (0 = unlimited)\n");
-    fprintf(out, "  -O0           disable BF loop optimizations\n");
-    fprintf(out, "  -o FILE       output path for 'build'\n");
+    fputs("usage:\n"
+          "  bfpp [run] <file.bfpp|-> [-t] [--tape N] [--max-steps N] [-O0] [--stats]\n"
+          "  bfpp check <file.bfpp|-> [-O0] [--stats]\n"
+          "  bfpp build <file.bfpp|-> [-o out.bfc|-] [-O0] [--stats]\n"
+          "  bfpp exec <file.bfc> [-t] [--tape N] [--max-steps N] [--stats]\n"
+          "  bfpp disasm <file.bfpp|file.bfc|-> [-O0]\n"
+          "  bfpp -h | --help | -v | --version\n\n"
+          "options:\n"
+          "  -t, --trace   trace executed instructions to stderr\n", out);
+    fprintf(out, "  --tape N      tape size: 1..%d cells (default %d)\n",
+            INT_MAX, DEFAULT_TAPE);
+    fputs("  --max-steps N stop after N VM instructions, including HALT (0 = unlimited)\n"
+          "  -O0           disable BF loop and no-op optimizations\n"
+          "  -o FILE       output path for build (- = binary stdout)\n"
+          "  --stats       compilation/load and execution statistics on stderr\n"
+          "  --            treat remaining arguments as filenames\n"
+          "  -             read source from stdin (runtime input then reaches EOF)\n", out);
 }
 
-static int parse_int_opt(const char *s, long *out)
+static int parse_int_opt(const char *s, long long *out)
 {
-    char *end = NULL;
-    long v;
+    char *end;
+    long long v;
+    const char *p = s;
+    if (!*p) return 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return 0;
+        p++;
+    }
     errno = 0;
-    v = strtol(s, &end, 10);
-    if (errno || !end || *end != '\0')
-        return 0;
+    v = strtoll(s, &end, 10);
+    if (errno || *end) return 0;
     *out = v;
     return 1;
 }
 
 int main(int argc, char **argv)
 {
-    const char *cmd;
-    const char *file = NULL;
-    const char *out = NULL;
-    int tapeSize = DEFAULT_TAPE;
-    int trace = 0;
-    int opt = 1;
+    const char *cmd = "run", *file = NULL, *out = NULL;
+    int tapeSize = DEFAULT_TAPE, trace = 0, opt = 1, stats = 0;
+    int i, first = 1, positional = 0, runtimeOpts = 0;
     long long maxSteps = 0;
-    int i;
+    CG *cg;
+    double start, elapsed;
 
     if (argc < 2) {
         usage(stderr);
         return 1;
     }
-    cmd = argv[1];
-    if (!strcmp(cmd, "-h") || !strcmp(cmd, "--help")) {
-        usage(stdout);
-        return 0;
-    }
-    if (!strcmp(cmd, "-v") || !strcmp(cmd, "--version")) {
+    if (!strcmp(argv[1], "-v") || !strcmp(argv[1], "--version")) {
         printf("bfpp %s\n", BFPP_VERSION);
         return 0;
     }
-    if (strcmp(cmd, "run") && strcmp(cmd, "build") &&
-        strcmp(cmd, "exec") && strcmp(cmd, "disasm")) {
-        fprintf(stderr, "bfpp: unknown command '%s'\n", cmd);
-        usage(stderr);
-        return 1;
+    if (!strcmp(argv[1], "run") || !strcmp(argv[1], "build") ||
+        !strcmp(argv[1], "exec") || !strcmp(argv[1], "disasm") ||
+        !strcmp(argv[1], "check")) {
+        cmd = argv[1];
+        first = 2;
     }
-
-    for (i = 2; i < argc; i++) {
+    for (i = first; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "-t") || !strcmp(a, "--trace")) {
+        if (!positional && (!strcmp(a, "-h") || !strcmp(a, "--help"))) {
+            usage(stdout);
+            return 0;
+        } else if (!positional && !strcmp(a, "--")) {
+            positional = 1;
+        } else if (!positional && (!strcmp(a, "-t") || !strcmp(a, "--trace"))) {
             trace = 1;
-        } else if (!strcmp(a, "-O0")) {
+            runtimeOpts = 1;
+        } else if (!positional && !strcmp(a, "-O0")) {
             opt = 0;
-        } else if (!strcmp(a, "-o")) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "bfpp: -o requires a path\n");
+        } else if (!positional && !strcmp(a, "--stats")) {
+            stats = 1;
+        } else if (!positional && !strcmp(a, "-o")) {
+            if (i + 1 >= argc || out) {
+                fputs("bfpp: -o requires a single output path\n", stderr);
                 return 1;
             }
             out = argv[++i];
-        } else if (!strcmp(a, "--tape")) {
-            long v;
-            if (i + 1 >= argc || !parse_int_opt(argv[++i], &v) || v < 1) {
-                fprintf(stderr, "bfpp: --tape requires a positive integer\n");
+        } else if (!positional && (!strcmp(a, "--tape") || !strncmp(a, "--tape=", 7))) {
+            const char *value = a[6] == '=' ? a + 7 : (i + 1 < argc ? argv[++i] : "");
+            long long v;
+            if (!parse_int_opt(value, &v) || v < 1 || v > INT_MAX) {
+                fprintf(stderr, "bfpp: --tape requires an integer in 1..%d\n", INT_MAX);
                 return 1;
             }
             tapeSize = (int)v;
-        } else if (!strncmp(a, "--tape=", 7)) {
-            long v;
-            if (!parse_int_opt(a + 7, &v) || v < 1) {
-                fprintf(stderr, "bfpp: --tape requires a positive integer\n");
+            runtimeOpts = 1;
+        } else if (!positional && (!strcmp(a, "--max-steps") || !strncmp(a, "--max-steps=", 12))) {
+            const char *value = a[11] == '=' ? a + 12 : (i + 1 < argc ? argv[++i] : "");
+            if (!parse_int_opt(value, &maxSteps)) {
+                fputs("bfpp: --max-steps requires a non-negative 64-bit integer\n", stderr);
                 return 1;
             }
-            tapeSize = (int)v;
-        } else if (!strcmp(a, "--max-steps")) {
-            long v;
-            if (i + 1 >= argc || !parse_int_opt(argv[++i], &v) || v < 0) {
-                fprintf(stderr, "bfpp: --max-steps requires a non-negative integer\n");
-                return 1;
-            }
-            maxSteps = v;
-        } else if (!strncmp(a, "--max-steps=", 12)) {
-            long v;
-            if (!parse_int_opt(a + 12, &v) || v < 0) {
-                fprintf(stderr, "bfpp: --max-steps requires a non-negative integer\n");
-                return 1;
-            }
-            maxSteps = v;
-        } else if (a[0] == '-' && a[1] != '\0') {
+            runtimeOpts = 1;
+        } else if (!positional && a[0] == '-' && a[1]) {
             fprintf(stderr, "bfpp: unknown option '%s'\n", a);
             return 1;
         } else if (!file) {
             file = a;
         } else {
-            fprintf(stderr, "bfpp: multiple input files given\n");
+            fputs("bfpp: multiple input files given\n", stderr);
             return 1;
         }
     }
-
     if (!file) {
-        fprintf(stderr, "bfpp: missing input file\n");
+        fputs("bfpp: missing input file\n", stderr);
         usage(stderr);
         return 1;
     }
-
-    if (!strcmp(cmd, "run")) {
-        CG *cg = compile_file(file, opt);
-        vm_run(cg, tapeSize, trace, maxSteps);
-        return 0;
+    if ((out && strcmp(cmd, "build")) ||
+        (runtimeOpts && strcmp(cmd, "run") && strcmp(cmd, "exec")) ||
+        (!opt && !strcmp(cmd, "exec")) || (stats && !strcmp(cmd, "disasm"))) {
+        fprintf(stderr, "bfpp: option is not supported by '%s' (see --help)\n", cmd);
+        return 1;
     }
+    if (!strcmp(cmd, "exec") && !strcmp(file, "-")) {
+        fputs("bfpp: exec requires a bytecode file; '-' reads source only\n", stderr);
+        return 1;
+    }
+    if (!strcmp(cmd, "build") && !strcmp(file, "-") && !out) {
+        fputs("bfpp: building stdin requires -o FILE (or -o -)\n", stderr);
+        return 1;
+    }
+    g_file = file;
+    start = stats ? now_seconds() : 0;
+    if (!strcmp(cmd, "exec") ||
+        (!strcmp(cmd, "disasm") && strcmp(file, "-") && is_bfc_file(file))) {
+        cg = load_bfc(file);
+    } else {
+        cg = compile_file(file, opt);
+    }
+    elapsed = stats ? now_seconds() - start : 0;
+    if (stats)
+        fprintf(stderr, "stats: %s_ms=%.3f instructions=%d functions=%d globals=%d\n",
+                !strcmp(cmd, "exec") ? "load" : "compile", elapsed * 1000,
+                cg->ncode, cg->nfuncs, cg->globalSize);
 
-    if (!strcmp(cmd, "build")) {
-        CG *cg = compile_file(file, opt);
+    if (!strcmp(cmd, "check")) {
+        fprintf(stdout, "checked %s (%d insns, %d functions, %d global cells)\n",
+                file, cg->ncode, cg->nfuncs, cg->globalSize);
+    } else if (!strcmp(cmd, "build")) {
         if (!out) {
             size_t n = strlen(file);
             char *p = xmalloc(n + 5);
             memcpy(p, file, n);
-            if (n >= 5 && !strcmp(file + n - 5, ".bfpp")) {
+            if (n >= 5 && !strcmp(file + n - 5, ".bfpp"))
                 memcpy(p + n - 5, ".bfc", 5);
-            } else {
+            else
                 memcpy(p + n, ".bfc", 5);
-            }
             out = p;
         }
-        save_bfc(cg, out);
-        printf("compiled %s -> %s (%d insns, %d functions, %d global cells)\n",
-               file, out, cg->ncode, cg->nfuncs, cg->globalSize);
-        return 0;
-    }
-
-    if (!strcmp(cmd, "exec")) {
-        CG *cg;
-        if (!is_bfc_file(file)) {
-            fprintf(stderr, "bfpp: '%s' is not a BFPP bytecode file\n", file);
+        if (strcmp(out, "-") && strcmp(file, "-") && same_file(out, file)) {
+            fputs("bfpp: output must not overwrite the source file\n", stderr);
             return 1;
         }
-        cg = load_bfc(file);
-        vm_run(cg, tapeSize, trace, maxSteps);
-        return 0;
-    }
-
-    /* disasm */
-    if (is_bfc_file(file)) {
-        CG *cg = load_bfc(file);
+        save_bfc(cg, out);
+        fprintf(!strcmp(out, "-") ? stderr : stdout,
+                "compiled %s -> %s (%d insns, %d functions, %d global cells)\n",
+                file, out, cg->ncode, cg->nfuncs, cg->globalSize);
+    } else if (!strcmp(cmd, "disasm")) {
         disassemble(cg);
     } else {
-        CG *cg = compile_file(file, opt);
-        disassemble(cg);
+        long long steps;
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        start = stats ? now_seconds() : 0;
+        steps = vm_run(cg, tapeSize, trace, maxSteps, stats);
+        if (stats)
+            fprintf(stderr, "stats: run_ms=%.3f steps=%lld\n",
+                    (now_seconds() - start) * 1000, steps);
     }
     return 0;
 }

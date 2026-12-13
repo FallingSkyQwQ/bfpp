@@ -1,0 +1,8 @@
+* text=auto
+*.c text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+Makefile text eol=lf
+tests/expected/*.txt text eol=lf
+*.bfc binary

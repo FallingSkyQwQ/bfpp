@@ -1,115 +1,30 @@
 # bfpp
 
-**Brainfuck++（BF++）**：用 C 实现的 Brainfuck 扩展语言编译器与字节码虚拟机。
+单文件 C11 Brainfuck++ 编译器与字节码 VM，无第三方依赖。支持变量、数组、表达式、控制流和递归函数；数值按 uint8 回绕。
 
-BF++ 保留原生 Brainfuck 的八个命令，同时用一套符号语法加入变量、数组、表达式、控制流和函数，写起来像一门真正的 C 家族小语言。编译器本身是单文件 `bfpp.c`，无第三方依赖。
-
-```text
-$i = 0;
-# $i < 5 {
-    &putint($i);
-    ." ";
-    $i += 1;
-}
-."\n";
-
-!fib($n) {
-    ? $n < 2 { ~ $n; }
-    :         { ~ &fib($n - 1) + &fib($n - 2); }
-}
-```
-
-## 构建与运行
+## 使用
 
 ```sh
-make                 # 生成 ./bfpp
-./bfpp run examples/fib.bfpp
-make test            # 运行回归测试
+make
+./bfpp examples/fib.bfpp
+./bfpp check examples/fib.bfpp
+./bfpp build examples/fib.bfpp -o fib.bfc
+./bfpp exec fib.bfc
+./bfpp disasm fib.bfc
 ```
 
-要求 C11 编译器（gcc / clang）。
+Windows：`gcc -std=c11 -O2 -o bfpp.exe bfpp.c`，使用 `./bfpp.exe`。
 
-## 命令行
+`--help` 查看全部选项；`--stats` 显示耗时，`-t` 跟踪指令，`-O0` 关闭 BF 优化。`--tape N` 设置纸带大小，`--max-steps N` 限制执行步数；`-` 读取 stdin 源码，`build -o -` 输出字节码。
 
-```text
-bfpp run <file.bfpp> [-t] [--tape N] [--max-steps N] [-O0]
-bfpp build <file.bfpp> [-o out.bfc] [-O0]
-bfpp exec <file.bfc> [-t] [--tape N] [--max-steps N]
-bfpp disasm <file.bfpp|file.bfc>
-bfpp -h | --help | -v | --version
+## 开发
+
+测试和基准需要 Python 3.8+：
+
+```sh
+make test
+make bench
+# 无 make 时：python tests/run_tests.py ./bfpp.exe
 ```
 
-- `run`：编译并直接执行源码。
-- `build`：输出 `.bfc` 字节码文件；`exec` 加载执行。
-- `disasm`：反汇编字节码。
-- `-t`：把每条指令的执行轨迹打印到 stderr。
-- `-O0`：关闭 BF 循环优化（用于对照语义）。
-
-## 语法
-
-| 语法 | 含义 |
-| --- | --- |
-| `+ - < > . ,` | 原生 Brainfuck，操作经典纸带 |
-| `[ ... ]` | 原生 Brainfuck 循环 |
-| `// ...`、`/* ... */` | 注释 |
-| `$x;` | 声明标量（初值 0） |
-| `$x = 5;` | 当前作用域没有 `x` 时声明并初始化，否则赋值 |
-| `$a[10];` | 声明 10 个单元的定长数组（大小必须是常量） |
-| `$a[$i] = 3;` | 数组下标读写，支持 `+= -= *= /= %=` |
-| `? 条件 { } : { }` | if / else |
-| `# 条件 { }` | while |
-| `@ $i = 0 -> 10 { }` | 范围 for，`[0, 10)`，步长 1，循环变量属于循环作用域 |
-| `^;` / `|;` | break / continue |
-| `!f($a, $b) { ... }` | 函数定义，参数按值传递 |
-| `~ 表达式;` | return（`~;` 返回 0） |
-| `&f(1, 2)` | 函数调用，支持递归与前向调用 |
-| `."text\n";` | 打印字符串，支持 `\n \t \r \0 \\ \" \' \xNN` |
-| `'A'` | 字符字面量 |
-| `+ - * / %` | 算术运算 |
-| `== != < <= > >=` | 比较，结果为 0/1 |
-| `&& \|\| !` | 逻辑运算，短路求值 |
-| `( )` | 分组 |
-| `&putint($x)` | 内建：输出 0..255 十进制 |
-| `&putchar($x)` | 内建：输出一个字节 |
-| `&readint()` | 内建：读入十进制整数（模 256） |
-| `&getchar()` | 内建：读入一个字节，EOF 为 0 |
-
-### 语义要点
-
-- 所有值都是 `uint8_t`，算术运算对 256 回绕；除法/取模除零为运行时错误。
-- `$变量` 与 `<` `>` 的纸带是两套独立存储，命名变量不会移动 BF 指针。
-- 块级作用域，允许遮蔽；函数内可以读取全局变量。
-- 函数参数、局部变量和数组位于调用帧，支持递归；参数不能是数组。
-- 数组下标越界、纸带越界、递归过深都会给出带行号的运行时错误。
-- 顶层 `$x = 5; $x = 6;` 中第二条视为赋值；要遮蔽外层变量，先在新作用域写 `$x;`。
-
-## 实现
-
-```text
-源码 → 词法分析 → 语法分析(AST) → 作用域解析/字节码生成 → VM
-```
-
-- 字节码为 `{op, a, b, line}` 结构，可序列化为带 `BFPP` magic 的 `.bfc` 文件。
-- VM 使用 `uint8_t` 纸带（默认 65536 格）、独立的变量内存、整数求值栈和调用栈；调用帧布局为 `[参数][局部变量]`。
-- 优化：连续 `+/-`、`</>` 合并，常量折叠，`[-]`/`[+]` 清零，`[->+<]` 一类循环合并为乘法搬移。
-- 编译错误退出码 1，运行时错误退出码 2，均输出 `文件:行号` 信息。
-
-## 示例
-
-| 文件 | 内容 |
-| --- | --- |
-| `examples/hello.bfpp` | 字符串输出 |
-| `examples/fib.bfpp` | 递归函数、全局变量 |
-| `examples/fizzbuzz.bfpp` | 嵌套 if/else、取模 |
-| `examples/arrays.bfpp` | 数组与 uint8 回绕 |
-| `examples/loop.bfpp` | break / continue |
-| `examples/chars.bfpp` | 字符字面量与 putchar |
-| `examples/bf-hello.bfpp` | 原生 Brainfuck 兼容性 |
-
-## 测试
-
-`tests/run_tests.sh` 覆盖全部示例（优化开/关两种模式）、`.bfc` 往返、内建输入输出、编译/运行时错误、纸带越界、步数限制和反汇编。当前共 26 项测试。
-
-## License
-
-见 [LICENSE](LICENSE)。
+语法见 [examples](examples)。许可证：[MIT](LICENSE)。
