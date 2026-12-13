@@ -48,6 +48,14 @@ static int read_int_builtin(void)
 }
 
 
+/* Pin the interpreter entry to a cache line so unrelated code growth cannot
+ * shift the hot dispatch loop and change its performance. */
+#if defined(__GNUC__)
+#define VM_ALIGN __attribute__((aligned(64)))
+#else
+#define VM_ALIGN
+#endif
+
 #define VM_NAME vm_general
 #define VM_PLAIN 0
 #include "internal/vm_loop.h"

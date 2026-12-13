@@ -25,6 +25,22 @@ static int hexval(int c)
     return -1;
 }
 
+/* ASCII-only classification avoids a locale table lookup per source byte. */
+static int ascii_alpha(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static int ascii_digit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int ascii_alnum(int c)
+{
+    return ascii_alpha(c) || ascii_digit(c);
+}
+
 /* Reads a quoted literal starting at L->pos (the opening quote). */
 static char *lex_quoted(Lexer *L, char quote, int *outlen)
 {
@@ -149,9 +165,9 @@ void lex_all(Lexer *L)
         col = L->col;
         c = s[L->pos];
 
-        if (isalpha((unsigned char)c) || c == '_') {
+        if (ascii_alpha((unsigned char)c) || c == '_') {
             size_t start = L->pos;
-            while (isalnum((unsigned char)s[L->pos]) || s[L->pos] == '_') {
+            while (ascii_alnum((unsigned char)s[L->pos]) || s[L->pos] == '_') {
                 L->pos++;
                 L->col++;
             }
@@ -161,9 +177,9 @@ void lex_all(Lexer *L)
             continue;
         }
 
-        if (isdigit((unsigned char)c)) {
+        if (ascii_digit((unsigned char)c)) {
             long long v = 0;
-            while (isdigit((unsigned char)s[L->pos])) {
+            while (ascii_digit((unsigned char)s[L->pos])) {
                 v = v * 10 + (s[L->pos] - '0');
                 if (v > 1000000000LL)
                     lex_error(line, col, "integer literal too large");

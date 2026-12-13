@@ -1,6 +1,9 @@
 /* Intentionally instantiated twice: one source of execution semantics,
  * with compile-time-disabled JIT/debug/counting branches for plain runs. */
-static long long VM_NAME(Program *cg, int tapeSize
+#ifndef VM_ALIGN
+#define VM_ALIGN
+#endif
+static long long VM_ALIGN VM_NAME(Program *cg, int tapeSize
 #if !VM_PLAIN
                         , int trace, long long maxSteps, int stats, int jitRequested
 #endif
@@ -528,13 +531,12 @@ static long long VM_NAME(Program *cg, int tapeSize
         case OP_PRINTC:
             if (fast && plan.literal) {
                 int n = plan.literalEnd[pc] - pc;
-                if (n > 1024) n = 1024;
                 if (fwrite(plan.literal + pc, 1, (size_t)n, stdout) != (size_t)n)
                     runtime_error(in.line, "cannot write stdout");
                 pc += n;
                 if (stats) steps += n - 1;
             } else if (fast) {
-                unsigned char buf[1024];
+                unsigned char buf[4096];
                 int n = 0;
                 do {
                     buf[n++] = (unsigned char)cg->code[pc++].a;
