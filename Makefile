@@ -18,7 +18,7 @@ OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 DEPS := $(OBJECTS:.o=.d)
 INCLUDES := -Iinclude -Isrc
 
-.PHONY: all test test-vm test-jit bench bench-jit verify measure test-core clean FORCE
+.PHONY: all test test-vm test-jit bench bench-jit verify measure test-core test-levenshtein bench-levenshtein clean FORCE
 .DELETE_ON_ERROR:
 all: $(BIN)
 
@@ -50,7 +50,7 @@ test-core: $(BUILD_DIR)/core-tests$(suffix $(BIN))
 $(BUILD_DIR)/core-tests$(suffix $(BIN)): tests/core_tests.c $(filter-out $(BUILD_DIR)/cli.o,$(OBJECTS)) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/core_tests.c $(filter-out $(BUILD_DIR)/cli.o,$(OBJECTS)) $(LDLIBS)
 
-test: $(BIN) test-core
+test: $(BIN) test-core test-levenshtein
 	$(PYTHON) tests/run_tests.py ./$(BIN)
 
 test-vm: $(BIN)
@@ -58,6 +58,12 @@ test-vm: $(BIN)
 
 test-jit: $(BIN)
 	$(PYTHON) tests/run_tests.py ./$(BIN) --jit
+
+test-levenshtein: $(BIN)
+	$(PYTHON) tests/test_levenshtein.py ./$(BIN)
+
+bench-levenshtein: $(BIN)
+	$(PYTHON) tests/benchmark_levenshtein.py ./$(BIN) --cc $(CC)
 
 bench: $(BIN)
 	$(PYTHON) tests/benchmark.py ./$(BIN)

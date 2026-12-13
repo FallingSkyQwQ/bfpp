@@ -1,0 +1,832 @@
+// Levenshtein: languages3's ordered all-pairs Wagner-Fischer benchmark.
+// Generated dispatcher for 63 byte arrays; algorithm below is ordinary BFPP.
+// stdin: verify count; then length_low length_high LF, raw string bytes LF.
+// Constraints: ASCII, <=258 bytes, at most one >255. Distances use two bytes.
+$length_low[63]; $length_high[63]; $tail0[63]; $tail1[63];
+$short[256]; $long[256]; $long_tail[2];
+$prev_low[256]; $prev_high[256]; $curr_low[256]; $curr_high[256];
+$count[5]; $out_high; $minimum_low; $minimum_high; $found;
+$word0[256];
+$word1[256];
+$word2[256];
+$word3[256];
+$word4[256];
+$word5[256];
+$word6[256];
+$word7[256];
+$word8[256];
+$word9[256];
+$word10[256];
+$word11[256];
+$word12[256];
+$word13[256];
+$word14[256];
+$word15[256];
+$word16[256];
+$word17[256];
+$word18[256];
+$word19[256];
+$word20[256];
+$word21[256];
+$word22[256];
+$word23[256];
+$word24[256];
+$word25[256];
+$word26[256];
+$word27[256];
+$word28[256];
+$word29[256];
+$word30[256];
+$word31[256];
+$word32[256];
+$word33[256];
+$word34[256];
+$word35[256];
+$word36[256];
+$word37[256];
+$word38[256];
+$word39[256];
+$word40[256];
+$word41[256];
+$word42[256];
+$word43[256];
+$word44[256];
+$word45[256];
+$word46[256];
+$word47[256];
+$word48[256];
+$word49[256];
+$word50[256];
+$word51[256];
+$word52[256];
+$word53[256];
+$word54[256];
+$word55[256];
+$word56[256];
+$word57[256];
+$word58[256];
+$word59[256];
+$word60[256];
+$word61[256];
+$word62[256];
+
+!store_byte($id,$index,$value,$page) {
+    ? $page {
+        ? !$index { $tail0[$id]=$value; } : { $tail1[$id]=$value; }
+        ~ 0;
+    }
+    ? $id==0 { $word0[$index]=$value; ~ 0; }
+    ? $id==1 { $word1[$index]=$value; ~ 0; }
+    ? $id==2 { $word2[$index]=$value; ~ 0; }
+    ? $id==3 { $word3[$index]=$value; ~ 0; }
+    ? $id==4 { $word4[$index]=$value; ~ 0; }
+    ? $id==5 { $word5[$index]=$value; ~ 0; }
+    ? $id==6 { $word6[$index]=$value; ~ 0; }
+    ? $id==7 { $word7[$index]=$value; ~ 0; }
+    ? $id==8 { $word8[$index]=$value; ~ 0; }
+    ? $id==9 { $word9[$index]=$value; ~ 0; }
+    ? $id==10 { $word10[$index]=$value; ~ 0; }
+    ? $id==11 { $word11[$index]=$value; ~ 0; }
+    ? $id==12 { $word12[$index]=$value; ~ 0; }
+    ? $id==13 { $word13[$index]=$value; ~ 0; }
+    ? $id==14 { $word14[$index]=$value; ~ 0; }
+    ? $id==15 { $word15[$index]=$value; ~ 0; }
+    ? $id==16 { $word16[$index]=$value; ~ 0; }
+    ? $id==17 { $word17[$index]=$value; ~ 0; }
+    ? $id==18 { $word18[$index]=$value; ~ 0; }
+    ? $id==19 { $word19[$index]=$value; ~ 0; }
+    ? $id==20 { $word20[$index]=$value; ~ 0; }
+    ? $id==21 { $word21[$index]=$value; ~ 0; }
+    ? $id==22 { $word22[$index]=$value; ~ 0; }
+    ? $id==23 { $word23[$index]=$value; ~ 0; }
+    ? $id==24 { $word24[$index]=$value; ~ 0; }
+    ? $id==25 { $word25[$index]=$value; ~ 0; }
+    ? $id==26 { $word26[$index]=$value; ~ 0; }
+    ? $id==27 { $word27[$index]=$value; ~ 0; }
+    ? $id==28 { $word28[$index]=$value; ~ 0; }
+    ? $id==29 { $word29[$index]=$value; ~ 0; }
+    ? $id==30 { $word30[$index]=$value; ~ 0; }
+    ? $id==31 { $word31[$index]=$value; ~ 0; }
+    ? $id==32 { $word32[$index]=$value; ~ 0; }
+    ? $id==33 { $word33[$index]=$value; ~ 0; }
+    ? $id==34 { $word34[$index]=$value; ~ 0; }
+    ? $id==35 { $word35[$index]=$value; ~ 0; }
+    ? $id==36 { $word36[$index]=$value; ~ 0; }
+    ? $id==37 { $word37[$index]=$value; ~ 0; }
+    ? $id==38 { $word38[$index]=$value; ~ 0; }
+    ? $id==39 { $word39[$index]=$value; ~ 0; }
+    ? $id==40 { $word40[$index]=$value; ~ 0; }
+    ? $id==41 { $word41[$index]=$value; ~ 0; }
+    ? $id==42 { $word42[$index]=$value; ~ 0; }
+    ? $id==43 { $word43[$index]=$value; ~ 0; }
+    ? $id==44 { $word44[$index]=$value; ~ 0; }
+    ? $id==45 { $word45[$index]=$value; ~ 0; }
+    ? $id==46 { $word46[$index]=$value; ~ 0; }
+    ? $id==47 { $word47[$index]=$value; ~ 0; }
+    ? $id==48 { $word48[$index]=$value; ~ 0; }
+    ? $id==49 { $word49[$index]=$value; ~ 0; }
+    ? $id==50 { $word50[$index]=$value; ~ 0; }
+    ? $id==51 { $word51[$index]=$value; ~ 0; }
+    ? $id==52 { $word52[$index]=$value; ~ 0; }
+    ? $id==53 { $word53[$index]=$value; ~ 0; }
+    ? $id==54 { $word54[$index]=$value; ~ 0; }
+    ? $id==55 { $word55[$index]=$value; ~ 0; }
+    ? $id==56 { $word56[$index]=$value; ~ 0; }
+    ? $id==57 { $word57[$index]=$value; ~ 0; }
+    ? $id==58 { $word58[$index]=$value; ~ 0; }
+    ? $id==59 { $word59[$index]=$value; ~ 0; }
+    ? $id==60 { $word60[$index]=$value; ~ 0; }
+    ? $id==61 { $word61[$index]=$value; ~ 0; }
+    ? $id==62 { $word62[$index]=$value; ~ 0; }
+    ~ 0;
+}
+
+!load_word($id,$target) {
+    $index=0; $high=$length_high[$id]; $low=$length_low[$id];
+    ? $id==0 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word0[$index]; }
+            : { $short[$index]=$word0[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==1 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word1[$index]; }
+            : { $short[$index]=$word1[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==2 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word2[$index]; }
+            : { $short[$index]=$word2[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==3 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word3[$index]; }
+            : { $short[$index]=$word3[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==4 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word4[$index]; }
+            : { $short[$index]=$word4[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==5 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word5[$index]; }
+            : { $short[$index]=$word5[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==6 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word6[$index]; }
+            : { $short[$index]=$word6[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==7 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word7[$index]; }
+            : { $short[$index]=$word7[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==8 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word8[$index]; }
+            : { $short[$index]=$word8[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==9 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word9[$index]; }
+            : { $short[$index]=$word9[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==10 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word10[$index]; }
+            : { $short[$index]=$word10[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==11 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word11[$index]; }
+            : { $short[$index]=$word11[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==12 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word12[$index]; }
+            : { $short[$index]=$word12[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==13 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word13[$index]; }
+            : { $short[$index]=$word13[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==14 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word14[$index]; }
+            : { $short[$index]=$word14[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==15 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word15[$index]; }
+            : { $short[$index]=$word15[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==16 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word16[$index]; }
+            : { $short[$index]=$word16[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==17 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word17[$index]; }
+            : { $short[$index]=$word17[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==18 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word18[$index]; }
+            : { $short[$index]=$word18[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==19 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word19[$index]; }
+            : { $short[$index]=$word19[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==20 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word20[$index]; }
+            : { $short[$index]=$word20[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==21 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word21[$index]; }
+            : { $short[$index]=$word21[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==22 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word22[$index]; }
+            : { $short[$index]=$word22[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==23 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word23[$index]; }
+            : { $short[$index]=$word23[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==24 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word24[$index]; }
+            : { $short[$index]=$word24[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==25 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word25[$index]; }
+            : { $short[$index]=$word25[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==26 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word26[$index]; }
+            : { $short[$index]=$word26[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==27 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word27[$index]; }
+            : { $short[$index]=$word27[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==28 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word28[$index]; }
+            : { $short[$index]=$word28[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==29 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word29[$index]; }
+            : { $short[$index]=$word29[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==30 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word30[$index]; }
+            : { $short[$index]=$word30[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==31 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word31[$index]; }
+            : { $short[$index]=$word31[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==32 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word32[$index]; }
+            : { $short[$index]=$word32[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==33 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word33[$index]; }
+            : { $short[$index]=$word33[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==34 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word34[$index]; }
+            : { $short[$index]=$word34[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==35 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word35[$index]; }
+            : { $short[$index]=$word35[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==36 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word36[$index]; }
+            : { $short[$index]=$word36[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==37 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word37[$index]; }
+            : { $short[$index]=$word37[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==38 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word38[$index]; }
+            : { $short[$index]=$word38[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==39 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word39[$index]; }
+            : { $short[$index]=$word39[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==40 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word40[$index]; }
+            : { $short[$index]=$word40[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==41 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word41[$index]; }
+            : { $short[$index]=$word41[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==42 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word42[$index]; }
+            : { $short[$index]=$word42[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==43 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word43[$index]; }
+            : { $short[$index]=$word43[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==44 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word44[$index]; }
+            : { $short[$index]=$word44[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==45 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word45[$index]; }
+            : { $short[$index]=$word45[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==46 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word46[$index]; }
+            : { $short[$index]=$word46[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==47 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word47[$index]; }
+            : { $short[$index]=$word47[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==48 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word48[$index]; }
+            : { $short[$index]=$word48[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==49 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word49[$index]; }
+            : { $short[$index]=$word49[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==50 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word50[$index]; }
+            : { $short[$index]=$word50[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==51 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word51[$index]; }
+            : { $short[$index]=$word51[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==52 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word52[$index]; }
+            : { $short[$index]=$word52[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==53 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word53[$index]; }
+            : { $short[$index]=$word53[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==54 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word54[$index]; }
+            : { $short[$index]=$word54[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==55 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word55[$index]; }
+            : { $short[$index]=$word55[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==56 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word56[$index]; }
+            : { $short[$index]=$word56[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==57 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word57[$index]; }
+            : { $short[$index]=$word57[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==58 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word58[$index]; }
+            : { $short[$index]=$word58[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==59 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word59[$index]; }
+            : { $short[$index]=$word59[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==60 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word60[$index]; }
+            : { $short[$index]=$word60[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==61 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word61[$index]; }
+            : { $short[$index]=$word61[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ? $id==62 {
+        # $high || $index<$low {
+            ? $target { $long[$index]=$word62[$index]; }
+            : { $short[$index]=$word62[$index]; }
+            $index+=1; ? !$index { ^; }
+        }
+        ? $target { $long_tail[0]=$tail0[$id]; $long_tail[1]=$tail1[$id]; }
+        ~ 0;
+    }
+    ~ 0;
+}
+
+!increment_count() {
+    $digit=0;
+    # 1 {
+        $count[$digit]+=1;
+        ? $count[$digit]<10 { ^; }
+        $count[$digit]=0; $digit+=1;
+    }
+}
+
+!print_count() {
+    $digit=4; $started=0;
+    # 1 {
+        ? $count[$digit] || $started || !$digit {
+            &putint($count[$digit]); $started=1;
+        }
+        ? !$digit { ^; }
+        $digit-=1;
+    }
+}
+
+!distance($first,$second) {
+    $a=$first; $b=$second; $temporary;
+    ? $length_high[$a]>$length_high[$b] ||
+      ($length_high[$a]==$length_high[$b] && $length_low[$a]>$length_low[$b]) {
+        $temporary=$a; $a=$b; $b=$temporary;
+    }
+    $m=$length_low[$a]; $nlow=$length_low[$b]; $nhigh=$length_high[$b];
+    &load_word($a,0); &load_word($b,1);
+    $j=0;
+    # 1 {
+        $prev_low[$j]=$j; $prev_high[$j]=0;
+        ? $j==$m { ^; }
+        $j+=1;
+    }
+    $i=0; $ihigh=0; $rowlow; $rowhigh; $character;
+    $column; $cost; $vlow; $vhigh; $otherlow; $otherhigh;
+    # $ihigh<$nhigh || ($ihigh==$nhigh && $i<$nlow) {
+        $rowlow=$i+1; $rowhigh=$ihigh+($rowlow==0);
+        $curr_low[0]=$rowlow; $curr_high[0]=$rowhigh;
+        ? $ihigh { $character=$long_tail[$i]; } : { $character=$long[$i]; }
+        $j=0;
+        # $j<$m {
+            $column=$j+1;
+            $cost=$short[$j]!=$character;
+            // Deletion: previous[column] + 1, with explicit byte carry.
+            $vlow=$prev_low[$column]+1;
+            $vhigh=$prev_high[$column]+($vlow==0);
+            // Insertion: current[j] + 1.
+            $otherlow=$curr_low[$j]+1;
+            $otherhigh=$curr_high[$j]+($otherlow==0);
+            ? $otherhigh<$vhigh || ($otherhigh==$vhigh && $otherlow<$vlow) {
+                $vlow=$otherlow; $vhigh=$otherhigh;
+            }
+            // Substitution: previous[j] + cost; a carry requires cost == 1.
+            $otherlow=$prev_low[$j]+$cost;
+            $otherhigh=$prev_high[$j]+($cost && $otherlow==0);
+            ? $otherhigh<$vhigh || ($otherhigh==$vhigh && $otherlow<$vlow) {
+                $vlow=$otherlow; $vhigh=$otherhigh;
+            }
+            $curr_low[$column]=$vlow; $curr_high[$column]=$vhigh;
+            $j+=1;
+        }
+        // Copy, rather than skip or shortcut rows, exactly as the reference.
+        $j=0;
+        # 1 {
+            $prev_low[$j]=$curr_low[$j]; $prev_high[$j]=$curr_high[$j];
+            ? $j==$m { ^; }
+            $j+=1;
+        }
+        $i+=1; ? !$i { $ihigh+=1; }
+    }
+    $out_high=$prev_high[$m];
+    ~ $prev_low[$m];
+}
+
+$verify=&readint(); $word_count=&readint();
+$word=0; $position; $page; $value;
+# $word<$word_count {
+    $length_low[$word]=&readint(); $length_high[$word]=&readint();
+    &getchar(); $position=0; $page=0;
+    # $page<$length_high[$word] ||
+      ($page==$length_high[$word] && $position<$length_low[$word]) {
+        $value=&getchar(); &store_byte($word,$position,$value,$page);
+        $position+=1; ? !$position { $page+=1; }
+    }
+    &getchar(); $word+=1;
+}
+
+$first=0; $second; $out_low;
+# $first<$word_count {
+    $second=0;
+    # $second<$word_count {
+        ? $first!=$second {
+            $out_low=&distance($first,$second);
+            // Verification mode emits every ordered pair, not used for timing.
+            ? $verify { &putint($out_high); ." "; &putint($out_low); ."\n"; }
+            ? !$found || $out_high<$minimum_high ||
+              ($out_high==$minimum_high && $out_low<$minimum_low) {
+                $minimum_low=$out_low; $minimum_high=$out_high; $found=1;
+            }
+            &increment_count();
+        }
+        $second+=1;
+    }
+    $first+=1;
+}
+."times: "; &print_count(); ."\nmin_distance: ";
+? $found {
+    @ $digit=0 -> 5 { $count[$digit]=0; }
+    # $minimum_high || $minimum_low {
+        &increment_count();
+        ? !$minimum_low { $minimum_high-=1; }
+        $minimum_low-=1;
+    }
+    &print_count();
+} : { ."-1"; }
+."\n";
