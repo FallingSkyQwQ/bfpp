@@ -44,6 +44,7 @@ def main():
     parser.add_argument("--baseline-cli", type=Path, required=True)
     parser.add_argument("--repeat", type=int, default=21)
     parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--runtime-only", action="store_true", help="measure VM phases only; still verify v1 encoding and output")
     parser.add_argument("--flags", default="-std=c11 -O2 -Wall -Wextra -pedantic; measure: -DBFPP_PROFILE")
     parser.add_argument("--no-jit", action="store_true")
     parser.add_argument("--json", type=Path, required=True)
@@ -57,7 +58,7 @@ def main():
               "baseline_revision": baseline_revision,
               "candidate_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).resolve().parent.parent).strip(),
               "script_sha256": sha(Path(__file__)), "jit": not args.no_jit,
-              "repeat": args.repeat, "warmup": args.warmup,
+              "repeat": args.repeat, "warmup": args.warmup, "runtime_only": args.runtime_only,
               "binaries": {k: {"path": str(p), "sha256": sha(p)} for k, p in {**{k + "_measure": p for k, p in bins.items()}, **clis}.items()},
               "cases": {}, "regressions": []}
     compute = []
@@ -80,7 +81,7 @@ def main():
                 raise RuntimeError(name + ": v1 encoding changed")
             if outputs["baseline"] != outputs["candidate"]:
                 raise RuntimeError(name + ": output changed")
-            for phase in ("compile", "load", "save", "vm"):
+            for phase in (("vm",) if args.runtime_only else ("compile", "load", "save", "vm")):
                 paths = {k: encoded[k] if phase in ("load", "vm") else path for k in bins}
                 probes = {k: measure(b, phase, paths[k], 1, not args.no_jit) for k, b in bins.items()}
                 iterations = min(100, max(1, int(50 / max(v["total_ms"] for v in probes.values()))))
