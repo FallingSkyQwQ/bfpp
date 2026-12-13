@@ -26,7 +26,9 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--jit", action="store_true", help="compare candidate JIT against baseline VM")
     modes.add_argument("--no-jit", action="store_true", help="benchmark the interpreter")
-    parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--json", type=Path, help="save all samples and binary identities")
+    parser.add_argument("--repeat", type=int, default=21)
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -35,15 +37,10 @@ def main():
         binaries = {"baseline": args.baseline.resolve(), **binaries}
     supports_no_jit = {label: b"--no-jit" in run(binary, ("--help",), capture=True)[1]
                        for label, binary in binaries.items()}
-    workloads = {
-        "symbols-20000 (compile+run)": ("run", "\n".join(f"$v{i}={i % 256};" for i in range(20000)) + "&putint($v19999);"),
-        "functions-5000 (compile+run)": ("run", "\n".join(f"!f{i}() {{ ~ {i % 256}; }}" for i in range(5000)) + "&putint(&f4999());"),
-        "odd-transfer (VM)": ("exec", "@ $i=0 -> 200 { @ $j=0 -> 200 { +[--->+<]>[-]< } }"),
-        "scalar-arithmetic (VM)": ("exec", "$x=0; @ $i=0 -> 200 { @ $j=0 -> 200 { @ $k=0 -> 20 { $x+=3; $x*=$j+1; } } } &putint($x);"),
-        "scalar-heavy (VM)": ("exec", "$x=0; @ $i=0 -> 200 { @ $j=0 -> 200 { @ $k=0 -> 200 { $x+=3; $x*=$j+1; } } } &putint($x);"),
-        "recursive-fib (VM)": ("exec", "!fib($n) { ? $n<2 { ~ $n; } : { ~ &fib($n-1)+&fib($n-2); } } @ $i=0 -> 8 { &putint(&fib(22)); }"),
-        "literal-output-7.8MiB (VM)": ("exec", '@ $i=0 -> 200 { @ $j=0 -> 10 { ."' + "x" * 4096 + '"; } }'),
-    }
+    from workloads import WORKLOADS
+    workloads = WORKLOADS
+    import hashlib, json, platform
+    report = {"platform": platform.platform(), "binaries": {k: {"path": str(v), "sha256": hashlib.sha256(v.read_bytes()).hexdigest()} for k, v in binaries.items()}, "cases": {}}
     with tempfile.TemporaryDirectory(prefix="bfpp-bench-") as tmp:
         tmp = Path(tmp)
         for index, (name, (command, source)) in enumerate(workloads.items()):
@@ -63,6 +60,8 @@ def main():
                 _, outputs[label] = run(binary, commands[label], capture=True)
             if len(set(outputs.values())) != 1:
                 raise RuntimeError(f"{name}: baseline/candidate output mismatch")
+            for _ in range(args.warmup):
+                for label in binaries: run(binaries[label], commands[label])
             samples = {label: [] for label in binaries}
             # Alternate order to reduce systematic warm-cache/order bias.
             for repeat in range(args.repeat):
@@ -76,7 +75,12 @@ def main():
             text = "  ".join(f"{label}={value:.2f} ms" for label, value in medians.items())
             if "baseline" in medians:
                 text += f"  speedup={medians['baseline'] / medians['candidate']:.2f}x"
+            report["cases"][name] = {"samples_ms": samples, "medians_ms": medians, "output_sha256": hashlib.sha256(next(iter(outputs.values()))).hexdigest(), "commands": {k: list(map(str, v)) for k, v in commands.items()}}
             print(f"{name:32} {text}", flush=True)
+
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

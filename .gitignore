@@ -57,3 +57,7 @@ dkms.conf
 # bfpp build artifacts
 /bfpp
 *.bfc
+
+/build/
+/.cache/
+__pycache__/
