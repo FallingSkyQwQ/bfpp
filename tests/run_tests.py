@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Portable, byte-exact regression tests. Usage: python tests/run_tests.py [binary]."""
 import os
+import platform
 from pathlib import Path
 import random
 import struct
@@ -10,6 +11,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+JIT_MODE = "--jit" in sys.argv
+if JIT_MODE: sys.argv.remove("--jit")
 BIN = Path(sys.argv.pop(1) if len(sys.argv) > 1 else
            os.environ.get("BIN", ROOT / ("bfpp.exe" if os.name == "nt" else "bfpp"))).resolve()
 
@@ -28,7 +31,11 @@ class Regression(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
 
-    def call(self, *args, input=b"", cwd=ROOT):
+    def call(self, *args, input=b"", cwd=ROOT, jit=None):
+        if JIT_MODE and jit is not False and "--jit" not in args and args and \
+           str(args[0]) not in ("check", "build", "disasm", "--help", "--version"):
+            at = args.index("--") if "--" in args else len(args)
+            args = (*args[:at], "--jit", *args[at:])
         return subprocess.run([str(BIN), *map(str, args)], input=input,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               cwd=cwd, timeout=15)
@@ -300,6 +307,83 @@ class Regression(unittest.TestCase):
         for r in results: self.success(r, b"145")
         counts = [r.stderr.split(b"steps=")[-1].strip() for r in results]
         self.assertEqual(len(set(counts)), 1)
+
+    def test_jit_execution_and_stats(self):
+        source = self.source('$x=0; @ $i=0 -> 200 { $x+=3; $x*=$i+1; } &putint($x);')
+        plain = self.call("run", source, "--stats", jit=False)
+        native = self.call("run", source, "--jit", "--stats")
+        self.success(plain)
+        self.success(native, plain.stdout)
+        self.assertEqual(plain.stderr.split(b"steps=")[-1].strip(), native.stderr.split(b"steps=")[-1].strip())
+        if platform.machine().lower() in ("amd64", "x86_64") and not os.environ.get("BFPP_EXPECT_NO_JIT"):
+            self.assertIn(b"jit=on", native.stderr)
+            self.assertRegex(native.stderr, rb"native_steps=[1-9][0-9]*")
+        else:
+            self.assertIn(b"jit=off", native.stderr)
+
+    def test_jit_debug_and_limit_fallback(self):
+        p = self.source('$x=0; @ $i=0 -> 3 { $x+=1; } &putint($x);')
+        for flags, reason in ((("-t",), b"trace"), (("--max-steps=1000",), b"step-limit")):
+            r = self.call("run", p, "--jit", "--stats", *flags)
+            self.success(r, b"3")
+            self.assertIn(b"jit=off reason=" + reason, r.stderr)
+        for command in ("check", "build", "disasm"):
+            self.failure(self.call(command, p, "--jit"), message=b"not supported")
+
+    def test_jit_budget_fallback(self):
+        p = self.source('."' + "x" * 70000 + '";')
+        r = self.call("run", p, "--jit", "--stats")
+        self.success(r, b"x" * 70000)
+        self.assertIn(b"jit=off", r.stderr)
+
+    def test_jit_invalid_fallthrough_and_local_address(self):
+        p = self.dir / "invalid-native.bfc"
+        p.write_bytes(bytecode([(7, 1, 0, 1)]))
+        self.failure(self.call("exec", p, "--jit"), 2, b"program counter out of range")
+        p.write_bytes(bytecode([(35, 0, 0, 1), (0, 0, 0, 2), (14, 65535, 0, 3), (7, 1, 0, 4), (18, 0, 0, 4), (8, 0, 0, 4), (9, 0, 0, 4), (37, 0, 0, 4)],
+                              globals_=1, functions=(("f", 0, 65535, 2),)))
+        self.failure(self.call("exec", p, "--jit"), 2, b"local variable address out of range")
+
+    def test_jit_randomized_arithmetic(self):
+        rng = random.Random(4096)
+        source = ["!f($a,$b) { $value;"]
+        expressions = ("$a+$b", "$a-$b", "$a*$b", "-$a", "!$a", "$a==$b", "$a!=$b",
+                       "$a<$b", "$a<=$b", "$a>$b", "$a>=$b", "$a&&$b", "$a||$b")
+        source += ["$value = " + e + "; &putchar($value);" for e in expressions]
+        source += ["}"]
+        expected = bytearray()
+        for _ in range(100):
+            a, b = rng.randrange(256), rng.randrange(256)
+            source.append(f"&f({a},{b});")
+            expected.extend(v % 256 for v in (a+b,a-b,a*b,-a,not a,a==b,a!=b,a<b,a<=b,a>b,a>=b,bool(a and b),bool(a or b)))
+        p = self.source("\n".join(source))
+        for flags in ((), ("--jit",)):
+            self.success(self.call("run", p, *flags, jit=False), bytes(expected))
+        bfc = self.dir / "native.bfc"
+        self.success(self.call("build", p, "-o", bfc))
+        self.success(self.call("exec", bfc, "--jit"), bytes(expected))
+
+    def test_jit_vm_exit_errors(self):
+        cases = (('."prefix"; $i=1; $a[3]; $a[$i+3]=1;', b"out of bounds"),
+                 ('$x=1; $y=$x/0;', b"division by zero"),
+                 ('!f($x) { $y=$x+1; ~ &f($y); } &f(0);', b"call stack overflow"))
+        for source, message in cases:
+            p = self.source(source)
+            plain = self.call("run", p, jit=False)
+            native = self.call("run", p, "--jit")
+            self.failure(plain, 2, message)
+            self.failure(native, 2, message)
+            self.assertEqual(plain.stdout, native.stdout)
+
+    def test_function_index_rehash_and_forward_calls(self):
+        source = ["&putint(&f1999());"]
+        source += [f"!f{i}() {{ ~ {i % 256}; }}" for i in range(2000)]
+        p = self.source("\n".join(source))
+        self.success(self.call("run", p), b"207")
+        bfc = self.dir / "functions.bfc"
+        self.success(self.call("build", p, "-o", bfc))
+        self.success(self.call("exec", bfc, "--jit"), b"207")
+        self.failure(self.call("check", self.source("!f() {} !f() {}")), message=b"already defined")
 
     def test_missing_bytecode(self):
         self.failure(self.call("exec", self.dir / "missing.bfc"), message=b"cannot open")

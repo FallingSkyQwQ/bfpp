@@ -1,6 +1,6 @@
 # bfpp
 
-单文件 C11 Brainfuck++ 编译器与字节码 VM，无第三方依赖。支持变量、数组、表达式、控制流和递归函数；数值按 uint8 回绕。
+C11 Brainfuck++ 编译器与字节码 VM，无第三方依赖。支持变量、数组、表达式、控制流和递归函数；数值按 uint8 回绕。
 
 ## 使用
 
@@ -13,9 +13,9 @@ make
 ./bfpp disasm fib.bfc
 ```
 
-Windows：`gcc -std=c11 -O2 -o bfpp.exe bfpp.c`，使用 `./bfpp.exe`。
+Windows 使用 GNU Make：`mingw32-make`，生成 `bfpp.exe`。
 
-`--help` 查看全部选项；`--stats` 显示耗时，`-t` 跟踪指令，`-O0` 关闭 BF 优化。`--tape N` 设置纸带大小，`--max-steps N` 限制执行步数；`-` 读取 stdin 源码，`build -o -` 输出字节码。
+`--jit` 启用可选 x86-64 JIT（不支持的指令回退 VM）；`--help` 查看全部选项；`--stats` 显示耗时，`-t` 跟踪指令，`-O0` 关闭 BF 优化。`--tape N` 设置纸带大小，`--max-steps N` 限制执行步数；`-` 读取 stdin 源码，`build -o -` 输出字节码。
 
 ## 开发
 
@@ -23,8 +23,10 @@ Windows：`gcc -std=c11 -O2 -o bfpp.exe bfpp.c`，使用 `./bfpp.exe`。
 
 ```sh
 make test
+make test-jit
 make bench
+make bench-jit
 # 无 make 时：python tests/run_tests.py ./bfpp.exe
 ```
 
-语法见 [examples](examples)。许可证：[MIT](LICENSE)。
+源码按职责位于 `src/`，公共接口位于 `include/bfpp/`。语法见 [examples](examples)。许可证：[MIT](LICENSE)。
