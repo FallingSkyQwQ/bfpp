@@ -24,6 +24,19 @@ void jit_destroy(JitProgram *p)
 }
 
 #if BFPP_JIT_X64
+/* Large frames use the VM's optimized libc memset. A generated scalar/vector
+ * clear is slower for these calls; their bodies and returns may still be native. */
+static int jit_can_emit(Program *p, int pc)
+{
+    Insn *in = &p->code[pc];
+    if (!jit_supported(in->op)) return 0;
+    if (in->op == OP_CALL) {
+        Func *f = &p->funcs[in->a];
+        if (f->frameSize - f->argc >= 256) return 0;
+    }
+    return 1;
+}
+
 /* Leaf ABI: only volatile registers; r10=VM, r8=vars, r9=vstk, r11d=sp.
  * No native calls or native stack frames, including recursive BF++ code. */
 typedef struct {
@@ -457,7 +470,7 @@ static void jit_instruction(JitBuffer *b, Program *p, const unsigned char *heads
     Insn *in = &code[pc];
     int condition = 0;
     JIT_BYTES(b, 0xf3, 0x0f, 0x1e, 0xfa); /* ENDBR64: indirect-entry safe. */
-    if (!jit_supported(in->op)) { jit_return(b, pc); return; }
+    if (!jit_can_emit(p, pc)) { jit_return(b, pc); return; }
     if (heads[pc] && jit_block(b, p, heads, pc, stats)) return;
     if (jit_fused(b, code, count, pc, stats)) return;
     jit_count(b, stats, 1);
@@ -574,7 +587,7 @@ JitProgram jit_prepare(Program *cg, int stats)
             (in->op == OP_CALL && (in->a < 0 || in->a >= cg->nfuncs))) {
             p.reason = "invalid-program"; return p;
         }
-        if (jit_supported(cg->code[i].op)) {
+        if (jit_can_emit(cg, i)) {
             p.emitted++;
             if (cg->code[i].op != OP_JMP && cg->code[i].op != OP_JZ && cg->code[i].op != OP_JNZ)
                 scalar = 1;
@@ -597,7 +610,7 @@ JitProgram jit_prepare(Program *cg, int stats)
     {
         int span = 0, entries = 0;
         for (i = cg->ncode - 1; i >= 0; i--) {
-            span = jit_supported(cg->code[i].op) ? span + 1 : 0;
+            span = jit_can_emit(cg, i) ? span + 1 : 0;
             p.entries[i] = (unsigned char)(span >= 4);
             entries += p.entries[i] != 0;
         }
