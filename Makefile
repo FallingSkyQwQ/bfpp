@@ -2,37 +2,47 @@ CC ?= cc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -pedantic
 WINDOWS := $(filter Windows_NT,$(OS))$(findstring mingw,$(MAKE_HOST))
 ifneq ($(WINDOWS),)
-BIN := bfpp.exe
+BIN ?= bfpp.exe
 PYTHON ?= python
 ifeq ($(origin CC),default)
 CC := gcc
 endif
 else
-BIN := bfpp
+BIN ?= bfpp
 PYTHON ?= python3
 endif
 
+BUILD_DIR ?= build/default
 SOURCES := $(wildcard src/*.c)
-OBJECTS := $(patsubst src/%.c,build/%.o,$(SOURCES))
+OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 DEPS := $(OBJECTS:.o=.d)
 INCLUDES := -Iinclude -Isrc
 
-.PHONY: all test test-vm test-jit bench bench-jit clean
+.PHONY: all test test-vm test-jit bench bench-jit verify measure clean FORCE
 .DELETE_ON_ERROR:
 all: $(BIN)
 
 $(BIN): $(OBJECTS)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS)
 
-build/%.o: src/%.c | build
+$(BUILD_DIR)/%.o: src/%.c $(BUILD_DIR)/config | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-build:
-ifneq ($(WINDOWS),)
-	cmd /c "if not exist build mkdir build"
-else
-	mkdir -p build
-endif
+$(BUILD_DIR):
+	$(PYTHON) -c "from pathlib import Path; Path('$(BUILD_DIR)').mkdir(parents=True, exist_ok=True)"
+
+$(BUILD_DIR)/config: FORCE | $(BUILD_DIR)
+	$(PYTHON) tests/build_config.py $@ "$(CC)" "$(CPPFLAGS)" "$(CFLAGS)" "$(LDFLAGS)" "$(LDLIBS)"
+
+FORCE:
+
+verify:
+	$(PYTHON) tests/verify.py --cc $(CC)
+
+measure: $(BUILD_DIR)/measure$(suffix $(BIN))
+
+$(BUILD_DIR)/measure$(suffix $(BIN)): tests/measure.c $(SOURCES) $(wildcard include/bfpp/*.h src/internal/*.h) $(BUILD_DIR)/config | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -DBFPP_PROFILE $(LDFLAGS) -o $@ tests/measure.c $(filter-out src/cli.c,$(SOURCES)) $(LDLIBS) $(if $(WINDOWS),-lpsapi,)
 
 test: $(BIN)
 	$(PYTHON) tests/run_tests.py ./$(BIN)
@@ -50,6 +60,6 @@ bench-jit: $(BIN)
 	$(PYTHON) tests/benchmark.py ./$(BIN) --baseline ./$(BIN) --jit
 
 clean:
-	$(PYTHON) -c "from pathlib import Path; [p.unlink() for p in [Path('$(BIN)'), *Path('build').glob('*.o'), *Path('build').glob('*.d'), *Path('examples').glob('*.bfc')] if p.is_file()]"
+	$(PYTHON) -c "from pathlib import Path; [p.unlink() for p in [Path('$(BIN)'), Path('$(BUILD_DIR)/measure$(suffix $(BIN))'), *Path('$(BUILD_DIR)').glob('*.o'), *Path('$(BUILD_DIR)').glob('*.d'), *Path('examples').glob('*.bfc')] if p.is_file()]"
 
 -include $(DEPS)
