@@ -51,9 +51,11 @@ def main():
     if args.repeat < 3 or args.warmup < 0: parser.error("invalid repeat/warmup")
     bins = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
     clis = {"baseline": args.baseline_cli.resolve(), "candidate": args.candidate_cli.resolve()}
+    identity = clis["baseline"].parent / "identity.json"
+    baseline_revision = json.loads(identity.read_text(encoding="utf-8"))["revision"] if identity.exists() else None
     report = {"platform": platform.platform(), "flags": args.flags,
-              "baseline_revision": "ff3736d",
-              "candidate_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "baseline_revision": baseline_revision,
+              "candidate_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).resolve().parent.parent).strip(),
               "script_sha256": sha(Path(__file__)), "jit": not args.no_jit,
               "repeat": args.repeat, "warmup": args.warmup,
               "binaries": {k: {"path": str(p), "sha256": sha(p)} for k, p in {**{k + "_measure": p for k, p in bins.items()}, **clis}.items()},

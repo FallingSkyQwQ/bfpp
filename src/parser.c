@@ -594,7 +594,7 @@ static Stmt *parse_stmt(Parser *P, int topLevel)
 
 void parse_program(Parser *P, StmtVec *out)
 {
-    out->arena = xcalloc(1, sizeof(Arena));
+    if (!out->arena) out->arena = xcalloc(1, sizeof(Arena));
     P->arena = out->arena;
     while (!check(P, T_EOF)) {
         Stmt *s = parse_stmt(P, 1);

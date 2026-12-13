@@ -18,7 +18,7 @@ OBJECTS := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 DEPS := $(OBJECTS:.o=.d)
 INCLUDES := -Iinclude -Isrc
 
-.PHONY: all test test-vm test-jit bench bench-jit verify measure clean FORCE
+.PHONY: all test test-vm test-jit bench bench-jit verify measure test-core clean FORCE
 .DELETE_ON_ERROR:
 all: $(BIN)
 
@@ -44,7 +44,13 @@ measure: $(BUILD_DIR)/measure$(suffix $(BIN))
 $(BUILD_DIR)/measure$(suffix $(BIN)): tests/measure.c $(SOURCES) $(wildcard include/bfpp/*.h src/internal/*.h) $(BUILD_DIR)/config | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) -DBFPP_PROFILE $(LDFLAGS) -o $@ tests/measure.c $(filter-out src/cli.c,$(SOURCES)) $(LDLIBS) $(if $(WINDOWS),-lpsapi,)
 
-test: $(BIN)
+test-core: $(BUILD_DIR)/core-tests$(suffix $(BIN))
+	$(PYTHON) -c "import subprocess; subprocess.run(['./$(BUILD_DIR)/core-tests$(suffix $(BIN))'], check=True)"
+
+$(BUILD_DIR)/core-tests$(suffix $(BIN)): tests/core_tests.c $(filter-out $(BUILD_DIR)/cli.o,$(OBJECTS)) | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/core_tests.c $(filter-out $(BUILD_DIR)/cli.o,$(OBJECTS)) $(LDLIBS)
+
+test: $(BIN) test-core
 	$(PYTHON) tests/run_tests.py ./$(BIN)
 
 test-vm: $(BIN)
@@ -60,6 +66,6 @@ bench-jit: $(BIN)
 	$(PYTHON) tests/benchmark.py ./$(BIN) --baseline ./$(BIN) --jit
 
 clean:
-	$(PYTHON) -c "from pathlib import Path; [p.unlink() for p in [Path('$(BIN)'), Path('$(BUILD_DIR)/measure$(suffix $(BIN))'), *Path('$(BUILD_DIR)').glob('*.o'), *Path('$(BUILD_DIR)').glob('*.d'), *Path('examples').glob('*.bfc')] if p.is_file()]"
+	$(PYTHON) -c "from pathlib import Path; [p.unlink() for p in [Path('$(BIN)'), Path('$(BUILD_DIR)/measure$(suffix $(BIN))'), Path('$(BUILD_DIR)/core-tests$(suffix $(BIN))'), *Path('$(BUILD_DIR)').glob('*.o'), *Path('$(BUILD_DIR)').glob('*.d'), *Path('examples').glob('*.bfc')] if p.is_file()]"
 
 -include $(DEPS)

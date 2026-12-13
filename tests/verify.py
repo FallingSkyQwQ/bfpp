@@ -53,6 +53,11 @@ def main():
             env["ASAN_OPTIONS"] = "detect_leaks=1:halt_on_error=1"
             for source in sorted((ROOT / "examples").glob("*.bfpp")):
                 subprocess.run([str(binary), str(source)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=True)
+        if name in ("normal", "sanitizers"):
+            core = out / ("core-" + name + (".exe" if os.name == "nt" else ""))
+            subprocess.run([*common, *flags, "tests/core_tests.c", *[p for p in sources if Path(p).name != "cli.c"], "-o", str(core)], cwd=ROOT, check=True)
+            subprocess.run([str(core)], cwd=ROOT, env=env, check=True)
+            print("core-" + name + ": PASS", flush=True)
         results[name] = {"command": cmd, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
 
