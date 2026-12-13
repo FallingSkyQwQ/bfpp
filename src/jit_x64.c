@@ -1,15 +1,17 @@
 #include "internal/jit.h"
 #include "internal/jit_memory.h"
+#include "internal/execution.h"
 #include <limits.h>
+#include "internal/optional_alloc.h"
 #include <stdlib.h>
 #include <string.h>
 
 int jit_supported(int op)
 {
     return op == OP_PUSH || op == OP_DUP || op == OP_POP ||
-           op == OP_LOADG || op == OP_STOREG || op == OP_LOADL || op == OP_STOREL ||
-           (op >= OP_VADD && op <= OP_CGE && op != OP_VDIV && op != OP_VMOD) ||
-           op == OP_JMP || op == OP_JZ || op == OP_JNZ;
+           (op >= OP_LOADG && op <= OP_CGE) ||
+           op == OP_TADD || op == OP_TSHIFT || op == OP_TSET || op == OP_TMULADD || op == OP_TJZ ||
+           op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_CALL || op == OP_RET;
 }
 
 void jit_destroy(JitProgram *p)
@@ -17,6 +19,7 @@ void jit_destroy(JitProgram *p)
     if (p->memory) jit_memory_free(p->memory, p->bytes);
     free(p->labels);
     free(p->entries);
+    free(p->targets);
     memset(p, 0, sizeof(*p));
 }
 
@@ -41,7 +44,7 @@ static void jit_bytes(JitBuffer *b, const unsigned char *v, size_t n)
         cap = b->cap ? b->cap * 2 : 4096;
         while (cap < b->n + n) cap *= 2;
         if (cap > JIT_MAX_BYTES) cap = JIT_MAX_BYTES;
-        unsigned char *next = realloc(b->v, cap);
+        unsigned char *next = optional_realloc(b->v, cap);
         if (!next) { b->failed = b->oom = 1; return; }
         b->v = next;
         b->cap = cap;
@@ -82,8 +85,8 @@ static void jit_branch(JitBuffer *b, int condition, int target)
     else JIT_BYTES(b, 0xe9);
     if (b->npatches == b->patchcap) {
         int cap = b->patchcap ? b->patchcap * 2 : 64;
-        size_t *patches = malloc((size_t)cap * sizeof(size_t));
-        int *targets = malloc((size_t)cap * sizeof(int));
+        size_t *patches = optional_malloc((size_t)cap * sizeof(size_t));
+        int *targets = optional_malloc((size_t)cap * sizeof(int));
         if (!patches || !targets) {
             free(patches); free(targets);
             b->failed = b->oom = 1;
@@ -151,8 +154,8 @@ static void jit_local_address(JitBuffer *b, Insn *in, int pc)
 static void jit_count(JitBuffer *b, int stats, int n)
 {
     if (!stats) return;
-    JIT_BYTES(b, 0x49, 0x83, 0x82); jit_u32(b, (uint32_t)offsetof(VM, jitSteps));
-    JIT_BYTES(b, n);
+    JIT_BYTES(b, 0x49, 0x81, 0x82); jit_u32(b, (uint32_t)offsetof(VM, jitSteps));
+    jit_u32(b, (uint32_t)n);
 }
 
 /* Keep interior entry labels intact while bypassing a proven immediate
@@ -192,15 +195,287 @@ static int jit_fused(JitBuffer *b, Insn *code, int count, int pc, int stats)
     return 1;
 }
 
-static void jit_instruction(JitBuffer *b, Insn *code, int count, int pc, int stats)
+/* A block keeps its top value in eax and its entry sp in r11d. Guards run
+ * before any mutation; a failed whole-block proof resumes the original VM.
+ * Interior labels are still generated independently for arbitrary v1 jumps. */
+static int block_op(int op)
 {
+    return op == OP_PUSH || op == OP_DUP || op == OP_POP ||
+           op == OP_LOADG || op == OP_STOREG || op == OP_LOADL || op == OP_STOREL ||
+           (op >= OP_VADD && op <= OP_CGE && op != OP_VDIV && op != OP_VMOD) ||
+           op == OP_JMP || op == OP_JZ || op == OP_JNZ;
+}
+static void block_stack(JitBuffer *b, int store, int depth)
+{
+    JIT_BYTES(b, 0x43, store ? 0x89 : 0x8b, 0x84, 0x99);
+    jit_u32(b, (uint32_t)((depth - 1) * 4));
+}
+static void block_local(JitBuffer *b, Insn *in, int pc)
+{
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, fp));
+    JIT_BYTES(b, 0x81, 0xc1); jit_u32(b, (uint32_t)in->a);
+    JIT_BYTES(b, 0x81, 0xf9); jit_u32(b, MAX_CELLS);
+    jit_guard(b, 0x82, pc, 3);
+}
+static void block_binary(JitBuffer *b, int op)
+{
+    int condition = 0;
+    switch (op) {
+    case OP_VADD: JIT_BYTES(b, 0x01, 0xd0); break;
+    case OP_VSUB: JIT_BYTES(b, 0x29, 0xd0); break;
+    case OP_VMUL: JIT_BYTES(b, 0x0f, 0xaf, 0xc2); break;
+    case OP_CEQ: condition = 0x94; break;
+    case OP_CNE: condition = 0x95; break;
+    case OP_CLT: condition = 0x92; break;
+    case OP_CLE: condition = 0x96; break;
+    case OP_CGT: condition = 0x97; break;
+    case OP_CGE: condition = 0x93; break;
+    default: b->failed = 1; return;
+    }
+    if (condition) JIT_BYTES(b, 0x39, 0xd0, 0x0f, condition, 0xc0, 0x0f, 0xb6, 0xc0);
+    else JIT_BYTES(b, 0x0f, 0xb6, 0xc0);
+}
+static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int pc, int stats)
+{
+    int end = pc, depth = 0, need = 0, peak = 0, cached = 0, i;
+    while (end < p->ncode && end - pc < 128 && (end == pc || !heads[end]) && block_op(p->code[end].op)) {
+        int op = p->code[end].op, required = 0, change = 0;
+        if (op == OP_PUSH || op == OP_LOADG || op == OP_LOADL) change = 1;
+        else if (op == OP_DUP) { required = 1; change = 1; }
+        else if (op == OP_STOREG || op == OP_STOREL || op == OP_POP || op == OP_JZ || op == OP_JNZ) { required = 1; change = -1; }
+        else if (execution_binary(op)) { required = 2; change = -1; }
+        else if (op == OP_VNEG || op == OP_VNOT) required = 1;
+        if (required - depth > need) need = required - depth;
+        depth += change;
+        if (depth > peak) peak = depth;
+        end++;
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ) break;
+    }
+    if (end - pc < 4) return 0;
+    if (need) {
+        JIT_BYTES(b, 0x41, 0x81, 0xfb); jit_u32(b, (uint32_t)need);
+        jit_guard(b, 0x83, pc, 0);
+    }
+    if (peak) {
+        JIT_BYTES(b, 0x41, 0x81, 0xfb); jit_u32(b, (uint32_t)(MAX_VSTACK - peak + 1));
+        jit_guard(b, 0x82, pc, 0);
+    }
+    depth = 0;
+    for (i = pc; i < end; i++) {
+        Insn *in = &p->code[i];
+        int op = in->op;
+        if ((op == OP_LOADG || op == OP_LOADL) && i + 2 < end &&
+            (in[1].op == OP_PUSH || in[1].op == OP_LOADG || in[1].op == OP_LOADL) &&
+            execution_binary(in[2].op) && in[2].op != OP_VDIV && in[2].op != OP_VMOD) {
+            int store = i + 3 < end && in[3].a == in->a &&
+                        in[3].op == (op == OP_LOADG ? OP_STOREG : OP_STOREL);
+            int bin = in[2].op, immediate = in[1].op == OP_PUSH;
+            if (cached) block_stack(b, 1, depth);
+            if (op == OP_LOADL) block_local(b, in, i);
+            if (store && immediate && (bin == OP_VADD || bin == OP_VSUB)) {
+                int delta = in[1].a & 255;
+                if (bin == OP_VSUB) delta = -delta;
+                if (op == OP_LOADL) JIT_BYTES(b, 0x41, 0x80, 0x04, 0x08, (unsigned char)delta);
+                else { JIT_BYTES(b, 0x41, 0x80, 0x80); jit_u32(b, (uint32_t)in->a); JIT_BYTES(b, (unsigned char)delta); }
+            } else {
+                if (op == OP_LOADL) JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08);
+                else { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a); }
+                if (immediate) { JIT_BYTES(b, 0xba); jit_u32(b, (uint32_t)(in[1].a & 255)); }
+                else if (in[1].op == OP_LOADG) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x90); jit_u32(b, (uint32_t)in[1].a); }
+                else { block_local(b, in + 1, i + 1); JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x14, 0x08); }
+                block_binary(b, bin);
+                if (store) {
+                    if (op == OP_LOADL) { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); }
+                    else { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
+                }
+            }
+            cached = !store;
+            depth += !store;
+            i += store ? 3 : 2;
+        } else if (op == OP_PUSH || op == OP_LOADG || op == OP_LOADL || op == OP_DUP) {
+            if (cached) block_stack(b, 1, depth);
+            if (op == OP_PUSH) { JIT_BYTES(b, 0xb8); jit_u32(b, (uint32_t)(in->a & 255)); }
+            else if (op == OP_LOADG) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a); }
+            else if (op == OP_LOADL) { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08); }
+            else if (!cached) block_stack(b, 0, depth);
+            depth++; cached = 1;
+        } else if (op == OP_POP) { depth--; cached = 0; }
+        else if (op == OP_STOREG || op == OP_STOREL) {
+            if (!cached) block_stack(b, 0, depth);
+            if (op == OP_STOREG) { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
+            else { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); }
+            depth--; cached = 0;
+        } else if (execution_binary(op)) {
+            if (!cached) block_stack(b, 0, depth);
+            JIT_BYTES(b, 0x89, 0xc2);
+            block_stack(b, 0, depth - 1);
+            block_binary(b, op);
+            depth--; cached = 1;
+        } else if (op == OP_VNEG || op == OP_VNOT) {
+            if (!cached) block_stack(b, 0, depth);
+            if (op == OP_VNEG) JIT_BYTES(b, 0xf7, 0xd8, 0x0f, 0xb6, 0xc0);
+            else JIT_BYTES(b, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0);
+            cached = 1;
+        } else {
+            if (op != OP_JMP) {
+                if (!cached) block_stack(b, 0, depth);
+                depth--; cached = 0;
+            }
+            if (cached) block_stack(b, 1, depth);
+            if (depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)depth); }
+            jit_count(b, stats, end - pc);
+            if (op == OP_JMP) jit_branch(b, 0, in->a);
+            else {
+                JIT_BYTES(b, 0x85, 0xc0);
+                jit_branch(b, op == OP_JZ ? 0x84 : 0x85, in->a);
+                jit_branch(b, 0, i + 1);
+            }
+            return 1;
+        }
+    }
+    if (cached) block_stack(b, 1, depth);
+    if (depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)depth); }
+    jit_count(b, stats, end - pc);
+    jit_branch(b, 0, end);
+    return 1;
+}
+
+static void jit_call(JitBuffer *b, Program *p, int pc)
+{
+    Func *f = &p->funcs[p->code[pc].a];
+    size_t loop, at;
+    _Static_assert(sizeof(CallFrame) == 12 && offsetof(CallFrame, fp) == 4 && offsetof(CallFrame, frameTop) == 8, "x64 call frame layout");
+    JIT_BYTES(b, 0x41, 0x81, 0xfb); jit_u32(b, (uint32_t)f->argc);
+    jit_guard(b, 0x83, pc, 0);
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, csp));
+    JIT_BYTES(b, 0x81, 0xf9); jit_u32(b, MAX_CALLSTACK);
+    jit_guard(b, 0x82, pc, 0);
+    JIT_BYTES(b, 0x41, 0x8b, 0x82); jit_u32(b, (uint32_t)offsetof(VM, frameTop));
+    JIT_BYTES(b, 0x3d); jit_u32(b, (uint32_t)(MAX_CELLS - f->frameSize + 1));
+    jit_guard(b, 0x82, pc, 0);
+    JIT_BYTES(b, 0x6b, 0xc9, 0x0c); /* ecx = csp * sizeof(CallFrame) */
+    JIT_BYTES(b, 0x49, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, cstk));
+    JIT_BYTES(b, 0x48, 0x01, 0xca, 0xc7, 0x02); jit_u32(b, (uint32_t)(pc + 1));
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, fp));
+    JIT_BYTES(b, 0x89, 0x4a, 0x04, 0x89, 0x42, 0x08);
+    JIT_BYTES(b, 0x41, 0xff, 0x82); jit_u32(b, (uint32_t)offsetof(VM, csp));
+    JIT_BYTES(b, 0x41, 0x89, 0x82); jit_u32(b, (uint32_t)offsetof(VM, fp));
+    JIT_BYTES(b, 0x89, 0xc1, 0x81, 0xc1); jit_u32(b, (uint32_t)f->frameSize);
+    JIT_BYTES(b, 0x41, 0x89, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, frameTop));
+    if (f->argc) {
+        JIT_BYTES(b, 0x31, 0xc9); loop = b->n;
+        JIT_BYTES(b, 0x44, 0x89, 0xda, 0x81, 0xea); jit_u32(b, (uint32_t)f->argc);
+        JIT_BYTES(b, 0x01, 0xca, 0x41, 0x8b, 0x14, 0x91, 0x41, 0x88, 0x14, 0x00,
+                     0xff, 0xc0, 0xff, 0xc1, 0x81, 0xf9); jit_u32(b, (uint32_t)f->argc);
+        JIT_BYTES(b, 0x0f, 0x82); at = b->n; jit_u32(b, 0); jit_patch(b, at, loop);
+        JIT_BYTES(b, 0x41, 0x81, 0xeb); jit_u32(b, (uint32_t)f->argc);
+    }
+    if (f->frameSize > f->argc) {
+        int bytes = f->frameSize - f->argc, tail = bytes % 64, offset = 0, j;
+        /* SSE2 is part of the x64 baseline; xmm0 is volatile on both ABIs.
+         * Clear only the validated frame, without a native memset call. */
+        if (bytes >= 16) JIT_BYTES(b, 0x66, 0x0f, 0xef, 0xc0);
+        if (bytes >= 64) {
+            JIT_BYTES(b, 0x31, 0xc9); loop = b->n;
+            JIT_BYTES(b, 0xf3, 0x41, 0x0f, 0x7f, 0x04, 0x00);
+            for (j = 16; j < 64; j += 16) JIT_BYTES(b, 0xf3, 0x41, 0x0f, 0x7f, 0x44, 0x00, j);
+            JIT_BYTES(b, 0x83, 0xc0, 0x40, 0xff, 0xc1, 0x81, 0xf9); jit_u32(b, (uint32_t)(bytes / 64));
+            JIT_BYTES(b, 0x0f, 0x82); at = b->n; jit_u32(b, 0); jit_patch(b, at, loop);
+        }
+        while (tail >= 16) {
+            JIT_BYTES(b, 0xf3, 0x41, 0x0f, 0x7f, 0x44, 0x00, offset);
+            offset += 16; tail -= 16;
+        }
+        if (tail >= 8) {
+            JIT_BYTES(b, 0x49, 0xc7, 0x44, 0x00, offset); jit_u32(b, 0);
+            offset += 8; tail -= 8;
+        }
+        while (tail--) JIT_BYTES(b, 0x41, 0xc6, 0x44, 0x00, offset++, 0x00);
+    }
+
+    jit_branch(b, 0, f->entry);
+}
+static void jit_ret(JitBuffer *b, int pc)
+{
+    jit_underflow(b, pc, 1);
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, csp));
+    JIT_BYTES(b, 0x85, 0xc9); jit_guard(b, 0x85, pc, 0);
+    JIT_BYTES(b, 0xff, 0xc9, 0x41, 0x89, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, csp));
+    JIT_BYTES(b, 0x6b, 0xc9, 0x0c, 0x49, 0x8b, 0x82); jit_u32(b, (uint32_t)offsetof(VM, cstk));
+    JIT_BYTES(b, 0x48, 0x01, 0xc8, 0x8b, 0x50, 0x04, 0x41, 0x89, 0x92); jit_u32(b, (uint32_t)offsetof(VM, fp));
+    JIT_BYTES(b, 0x8b, 0x50, 0x08, 0x41, 0x89, 0x92); jit_u32(b, (uint32_t)offsetof(VM, frameTop));
+    JIT_BYTES(b, 0x8b, 0x08, 0x49, 0x8b, 0x82); jit_u32(b, (uint32_t)offsetof(VM, jitTargets));
+    JIT_BYTES(b, 0xff, 0x24, 0xc8); /* jmp targets[return_pc], no native recursion */
+}
+static void jit_tape(JitBuffer *b, Insn *in, int pc)
+{
+    JIT_BYTES(b, 0x49, 0x8b, 0x82); jit_u32(b, (uint32_t)offsetof(VM, tape));
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, dp));
+    if (in->op == OP_TADD) JIT_BYTES(b, 0x80, 0x04, 0x08, (unsigned char)in->a);
+    else if (in->op == OP_TSET) JIT_BYTES(b, 0xc6, 0x04, 0x08, (unsigned char)in->a);
+    else if (in->op == OP_TJZ) {
+        JIT_BYTES(b, 0x80, 0x3c, 0x08, 0x00); jit_branch(b, 0x84, in->a);
+    } else {
+        JIT_BYTES(b, 0x48, 0xc7, 0xc2); jit_u32(b, (uint32_t)in->a);
+        JIT_BYTES(b, 0x48, 0x01, 0xd1, 0x41, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, tapeSize));
+        JIT_BYTES(b, 0x48, 0x39, 0xd1); jit_guard(b, 0x82, pc, 0);
+        if (in->op == OP_TSHIFT) { JIT_BYTES(b, 0x41, 0x89, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, dp)); }
+        else {
+            JIT_BYTES(b, 0x41, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, dp));
+            JIT_BYTES(b, 0x0f, 0xb6, 0x14, 0x10, 0x69, 0xd2); jit_u32(b, (uint32_t)(in->b & 255));
+            JIT_BYTES(b, 0x00, 0x14, 0x08);
+        }
+    }
+}
+static void jit_array(JitBuffer *b, Insn *in, int pc)
+{
+    int store = in->op == OP_STOREGIDX || in->op == OP_STORELIDX;
+    int local = in->op == OP_LOADLIDX || in->op == OP_STORELIDX;
+    jit_underflow(b, pc, store ? 2 : 1);
+    JIT_BYTES(b, 0x43, 0x8b, 0x4c, 0x99, store ? 0xf8 : 0xfc);
+    JIT_BYTES(b, 0x81, 0xf9); jit_u32(b, (uint32_t)in->b);
+    jit_guard(b, 0x82, pc, 0);
+    if (local) {
+        JIT_BYTES(b, 0x41, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, fp));
+        JIT_BYTES(b, 0x81, 0xc2); jit_u32(b, (uint32_t)in->a);
+        JIT_BYTES(b, 0x01, 0xca, 0x81, 0xfa); jit_u32(b, MAX_CELLS);
+        jit_guard(b, 0x82, pc, 0);
+    } else { JIT_BYTES(b, 0x81, 0xc1); jit_u32(b, (uint32_t)in->a); }
+    if (store) {
+        JIT_BYTES(b, 0x43, 0x8b, 0x44, 0x99, 0xfc, 0x41, 0x88, 0x04, local ? 0x10 : 0x08,
+                     0x41, 0x83, 0xeb, 0x02);
+    } else {
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, local ? 0x10 : 0x08,
+                     0x43, 0x89, 0x44, 0x99, 0xfc);
+    }
+}
+
+static void jit_instruction(JitBuffer *b, Program *p, const unsigned char *heads, int pc, int stats)
+{
+    Insn *code = p->code;
+    int count = p->ncode;
     Insn *in = &code[pc];
     int condition = 0;
     JIT_BYTES(b, 0xf3, 0x0f, 0x1e, 0xfa); /* ENDBR64: indirect-entry safe. */
     if (!jit_supported(in->op)) { jit_return(b, pc); return; }
+    if (heads[pc] && jit_block(b, p, heads, pc, stats)) return;
     if (jit_fused(b, code, count, pc, stats)) return;
     jit_count(b, stats, 1);
     switch (in->op) {
+    case OP_CALL: jit_call(b, p, pc); break;
+    case OP_RET: jit_ret(b, pc); break;
+    case OP_TADD: case OP_TSHIFT: case OP_TSET: case OP_TMULADD: case OP_TJZ:
+        jit_tape(b, in, pc); break;
+    case OP_LOADGIDX: case OP_STOREGIDX: case OP_LOADLIDX: case OP_STORELIDX:
+        jit_array(b, in, pc); break;
+    case OP_VDIV: case OP_VMOD:
+        jit_underflow(b, pc, 2);
+        JIT_BYTES(b, 0x43, 0x8b, 0x4c, 0x99, 0xfc, 0x85, 0xc9);
+        jit_guard(b, 0x85, pc, 0);
+        JIT_BYTES(b, 0x43, 0x8b, 0x44, 0x99, 0xf8, 0x31, 0xd2, 0xf7, 0xf1);
+        if (in->op == OP_VMOD) JIT_BYTES(b, 0x89, 0xd0);
+        JIT_BYTES(b, 0x41, 0xff, 0xcb, 0x43, 0x89, 0x44, 0x99, 0xfc);
+        break;
     case OP_PUSH:
         jit_overflow(b, pc);
         JIT_BYTES(b, 0x43, 0xc7, 0x04, 0x99); jit_u32(b, (uint32_t)(in->a & 255));
@@ -281,9 +556,24 @@ JitProgram jit_prepare(Program *cg, int stats)
     p.reason = "unsupported-platform";
 #if BFPP_JIT_X64
     JitBuffer b;
+    unsigned char *heads;
     int i, backward = 0, scalar = 0;
+    if (cg->ncode <= 0) { p.reason = "no-hot-code"; return p; }
     if (cg->ncode > JIT_MAX_INSNS) { p.reason = "code-budget"; return p; }
+    for (i = 0; i < cg->nfuncs; i++) {
+        Func *f = &cg->funcs[i];
+        if (f->entry < 0 || f->entry >= cg->ncode || f->argc < 0 ||
+            f->frameSize < f->argc || f->frameSize > MAX_CELLS) {
+            p.reason = "invalid-program"; return p;
+        }
+    }
     for (i = 0; i < cg->ncode; i++) {
+        Insn *in = &cg->code[i];
+        if (((in->op == OP_JMP || in->op == OP_JZ || in->op == OP_JNZ || in->op == OP_TJZ) &&
+             (in->a < 0 || in->a > cg->ncode)) ||
+            (in->op == OP_CALL && (in->a < 0 || in->a >= cg->nfuncs))) {
+            p.reason = "invalid-program"; return p;
+        }
         if (jit_supported(cg->code[i].op)) {
             p.emitted++;
             if (cg->code[i].op != OP_JMP && cg->code[i].op != OP_JZ && cg->code[i].op != OP_JNZ)
@@ -295,9 +585,10 @@ JitProgram jit_prepare(Program *cg, int stats)
         p.reason = "no-hot-code";
         return p;
     }
-    p.entries = malloc((size_t)cg->ncode);
-    p.labels = malloc(((size_t)cg->ncode + 1) * sizeof(size_t));
-    if (!p.entries || !p.labels) {
+    p.entries = optional_malloc((size_t)cg->ncode);
+    p.labels = optional_malloc(((size_t)cg->ncode + 1) * sizeof(size_t));
+    p.targets = optional_malloc(((size_t)cg->ncode + 1) * sizeof(*p.targets));
+    if (!p.entries || !p.labels || !p.targets) {
         jit_destroy(&p); p.reason = "allocation-failed"; return p;
     }
     /* Avoid a native/VM bridge for tiny post-call fragments that the VM's
@@ -312,6 +603,17 @@ JitProgram jit_prepare(Program *cg, int stats)
         }
         if (!entries) { jit_destroy(&p); p.reason = "no-hot-code"; return p; }
     }
+    heads = optional_calloc((size_t)cg->ncode, 1);
+    if (!heads) { jit_destroy(&p); p.reason = "allocation-failed"; return p; }
+    heads[0] = 1;
+    for (i = 0; i < cg->ncode; i++) {
+        int op = cg->code[i].op;
+        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ || op == OP_TJZ)
+            if (cg->code[i].a < cg->ncode) heads[cg->code[i].a] = 1;
+        if ((!block_op(op) || op == OP_JMP || op == OP_JZ || op == OP_JNZ) && i + 1 < cg->ncode)
+            heads[i + 1] = 1;
+    }
+    for (i = 0; i < cg->nfuncs; i++) heads[cg->funcs[i].entry] = 1;
     memset(&b, 0, sizeof(b));
     JIT_BYTES(&b, 0xf3, 0x0f, 0x1e, 0xfa);
 #ifdef _WIN32
@@ -329,9 +631,10 @@ JitProgram jit_prepare(Program *cg, int stats)
 #endif
     for (i = 0; i < cg->ncode && !b.failed; i++) {
         p.labels[i] = b.n;
-        jit_instruction(&b, cg->code, cg->ncode, i, stats);
+        jit_instruction(&b, cg, heads, i, stats);
     }
     p.labels[cg->ncode] = b.n;
+    JIT_BYTES(&b, 0xf3, 0x0f, 0x1e, 0xfa);
     jit_return(&b, cg->ncode); /* Invalid fallthrough still reaches the VM check. */
     for (i = 0; i < b.npatches && !b.failed; i++) {
         if (b.targets[i] < 0 || b.targets[i] > cg->ncode) b.failed = 1;
@@ -344,10 +647,12 @@ JitProgram jit_prepare(Program *cg, int stats)
         p.memory = jit_memory_create(b.v, p.bytes);
         p.active = p.memory != NULL;
     }
-    free(b.v); free(b.patches); free(b.targets);
+    free(b.v); free(b.patches); free(b.targets); free(heads);
     if (p.active) {
         _Static_assert(sizeof(p.enter) == sizeof(p.memory), "x64 JIT pointer size");
         memcpy(&p.enter, &p.memory, sizeof(p.enter));
+        for (i = 0; i <= cg->ncode; i++)
+            p.targets[i] = (unsigned char *)p.memory + p.labels[i];
         p.reason = "active";
     } else {
         const char *reason = p.reason;

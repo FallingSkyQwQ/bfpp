@@ -480,7 +480,7 @@ class Regression(unittest.TestCase):
         p = self.dir / "entries.bfc"
         # Jump directly into a cached literal, including binary bytes.
         p.write_bytes(bytecode([(31, 3, 0, 1), (38, 65, 0, 2), (38, 66, 0, 2)] +
-                              [(38, i % 256, 0, 3) for i in range(2050)] + [(0, 0, 0, 4)]))
+                              [(38, i % 256, 0, 3) for i in range(2050)] + [(0, 0, 0, 4), (31, 0, 0, 5)]))
         for flags in (("--jit",), ("--no-jit",), ("--max-steps=3000",)):
             self.success(self.call("exec", p, *flags), bytes(i % 256 for i in range(2050)))
         for text, error in (("!f($x) { ~ &f($x); } &f(1);", b"overflow"),
@@ -502,6 +502,71 @@ class Regression(unittest.TestCase):
             r = self.call("exec", p, *flags)
             self.failure(r, 2, b"value stack overflow")
             self.assertIn(b":3: runtime error:", r.stderr)
+
+    def test_exhaustive_byte_arithmetic(self):
+        expressions = ("$a+$b", "$a-$b", "$a*$b", "-$a", "!$a", "$a==$b", "$a!=$b",
+                       "$a<$b", "$a<=$b", "$a>$b", "$a>=$b", "$a&&$b", "$a||$b")
+        source = "!f($a,$b) { " + " ".join("&putchar(" + e + ");" for e in expressions) + " }"
+        source += "@ $i=0 -> 255 { @ $j=0 -> 255 { &f($i,$j); } &f($i,255); }"
+        source += "@ $j=0 -> 255 { &f(255,$j); } &f(255,255);"
+        expected = bytearray()
+        for a in range(256):
+            for b in range(256):
+                expected.extend(v % 256 for v in (a+b,a-b,a*b,-a,not a,a==b,a!=b,a<b,a<=b,a>b,a>=b,bool(a and b),bool(a or b)))
+        p = self.source(source)
+        for flags in (("--no-jit",), ("--jit",)):
+            self.success(self.call("run", p, *flags), bytes(expected))
+
+    def test_recursive_native_stats_and_frame_reset(self):
+        p = self.source("""!even($x) { ? $x { ~ &odd($x-1); } ~ 1; }
+            !odd($x) { ? $x { ~ &even($x-1); } ~ 0; }
+            !f($x) { $a[3]; &putchar($a[0]); $a[0]=99; ~ &even($x); }
+            @ $i=0 -> 20 { &putchar(&f($i)); }""")
+        results = [self.call("run", p, "--stats", *flags) for flags in
+                   (("--no-jit",), ("--jit",), ("--no-jit", "--max-steps=100000"))]
+        for r in results: self.success(r, bytes(v for i in range(20) for v in (0, int(i % 2 == 0))))
+        self.assertEqual(len({r.stderr.split(b"steps=")[-1].strip() for r in results}), 1)
+
+    def test_native_extreme_operands_and_runtime_locations(self):
+        p = self.dir / "native-edges.bfc"
+        for op in (2, 4):
+            for offset in (-2147483648, -65536, -1, 65536, 2147483647):
+                p.write_bytes(bytecode([(7, 0, 0, 1), (9, 0, 0, 1), (op, offset, -2147483648, 3), (0, 0, 0, 4)]))
+                results = [self.call("exec", p, flag) for flag in ("--jit", "--no-jit")]
+                for r in results: self.failure(r, 2, b"out of bounds")
+                self.assertEqual(results[0].stderr, results[1].stderr)
+        # Local array index can fit its declaration but exceed remaining frame memory.
+        p.write_bytes(bytecode([(35, 0, 0, 1), (0, 0, 0, 2), (7, 1, 0, 3),
+                               (16, 65534, 2, 4), (9, 0, 0, 5), (7, 0, 0, 5), (37, 0, 0, 6)],
+                              globals_=1, functions=(("f", 0, 65535, 2),)))
+        for flag in ("--jit", "--no-jit"):
+            r = self.call("exec", p, flag)
+            self.failure(r, 2, b"local variable address")
+            self.assertIn(b":4: runtime error:", r.stderr)
+
+    def test_native_many_parameters(self):
+        names = ",".join(f"$p{i}" for i in range(160))
+        values = ",".join(str(i) for i in range(160))
+        p = self.source(f"!f({names}) {{ $zero[5]; &putint($zero[4]); ~ $p0+$p79+$p159; }} &putint(&f({values}));")
+        for flag in ("--jit", "--no-jit"):
+            self.success(self.call("run", p, flag), b"0238")
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_output_failure(self):
+        p = self.source('@ $i=0 -> 10 { ."' + "x" * 3000 + '"; }')
+        for flag in ("--jit", "--no-jit"):
+            with open("/dev/full", "wb") as sink:
+                r = subprocess.run([str(BIN), str(p), flag], stdout=sink, stderr=subprocess.PIPE, timeout=15)
+            self.failure(r, 2, b"cannot write stdout")
+
+    def test_native_frame_clear_sizes(self):
+        source = []
+        for i, size in enumerate((1,7,8,15,16,17,31,32,63,64,65,127,128,129,4096)):
+            source.append(f"!f{i}($x) {{ $a[{size}]; &putchar($a[{size-1}]); $a[{size-1}]=$x; ~ $a[{size-1}]; }}")
+            source.append(f"&putchar(&f{i}(13)); &putchar(&f{i}(27));")
+        p = self.source("\n".join(source))
+        for flag in ("--jit", "--no-jit"):
+            self.success(self.call("run", p, flag), bytes((0,13,0,27)) * 15)
 
 
 # Keep every original shell-test case separately visible in the portable suite.

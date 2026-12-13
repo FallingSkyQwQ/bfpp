@@ -17,6 +17,7 @@ typedef struct {
     int sp;
     CallFrame *cstk;
     int csp;
+    const void *const *jitTargets;
     int jitError;
     long long jitSteps, jitCalls;
 } VM;

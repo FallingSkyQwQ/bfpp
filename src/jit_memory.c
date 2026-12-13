@@ -23,6 +23,9 @@ void jit_memory_free(void *memory, size_t bytes)
 
 void *jit_memory_create(const unsigned char *code, size_t bytes)
 {
+#ifdef BFPP_JIT_MEMORY_FAIL
+    (void)code; (void)bytes; return NULL;
+#endif
     void *memory = NULL;
 #ifdef _WIN32
     DWORD oldProtect;

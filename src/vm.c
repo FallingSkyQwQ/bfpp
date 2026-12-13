@@ -1,9 +1,14 @@
 #include "bfpp/vm.h"
 #include "internal/vm_state.h"
 #include "internal/jit.h"
+#include "internal/execution.h"
+#include "bfpp/platform.h"
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef BFPP_PROFILE
+extern double bfpp_prepare_seconds, bfpp_execute_seconds;
+#endif
 
 static int vm_pop(VM *vm, int line)
 {
@@ -42,51 +47,31 @@ static int read_int_builtin(void)
     return (uint8_t)(v * sign);
 }
 
-/* Execution-only superinstructions. Disk bytecode and jump indices stay v1.
- * Only the first instruction is replaced; jumps into a sequence's interior
- * therefore retain their original behavior. Tracing and limits use plain code. */
-enum {
-    VM_GADDI = OP__COUNT, VM_LADDI, VM_GLOADADD, VM_LLOADADD
-};
-
-static Insn *vm_prepare(Program *cg)
-{
-    Insn *code = cg->code;
-    int i;
-    for (i = 0; i + 2 < cg->ncode; i++) {
-        Insn *a = &cg->code[i], *b = a + 1, *c = a + 2;
-        int op, delta;
-        if ((a->op != OP_LOADG && a->op != OP_LOADL) ||
-            b->op != OP_PUSH || (c->op != OP_VADD && c->op != OP_VSUB))
-            continue;
-        delta = b->a & 255;
-        if (c->op == OP_VSUB) delta = -delta;
-        op = a->op == OP_LOADG ? VM_GLOADADD : VM_LLOADADD;
-        if (i + 3 < cg->ncode && a[3].a == a->a &&
-            a[3].op == (a->op == OP_LOADG ? OP_STOREG : OP_STOREL))
-            op = a->op == OP_LOADG ? VM_GADDI : VM_LADDI;
-        if (code == cg->code) {
-            code = xmalloc((size_t)cg->ncode * sizeof(Insn));
-            memcpy(code, cg->code, (size_t)cg->ncode * sizeof(Insn));
-        }
-        code[i].op = (uint8_t)op;
-        code[i].b = delta;
-    }
-    return code;
-}
 
 long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
                         int stats, int jitRequested)
 {
+#ifdef BFPP_PROFILE
+    double profileStart = now_seconds(), executionStart;
+#endif
     VM vm;
     JitProgram jit;
     memset(&jit, 0, sizeof(jit));
     jit.reason = trace ? "trace" : maxSteps ? "step-limit" : "not-requested";
+    double prepareStart = stats ? now_seconds() : 0;
     if (jitRequested && !trace && !maxSteps) jit = jit_prepare(cg, stats);
     int pc = 0;
     long long steps = 0;
     int countSteps = maxSteps != 0 || stats;
-    Insn *code = !trace && !maxSteps ? vm_prepare(cg) : cg->code;
+    int fast = !trace && !maxSteps;
+#ifdef BFPP_REFERENCE_VM
+    fast = 0;
+#endif
+    ExecutionPlan plan = { cg->code, NULL, NULL, 0 };
+    if (fast) plan = execution_prepare(cg);
+    Insn *code = plan.code;
+    if (stats) fprintf(stderr, "stats: prepare_ms=%.3f plan_bytes=%zu\n",
+                       (now_seconds() - prepareStart) * 1000, plan.bytes);
 
     memset(&vm, 0, sizeof(vm));
     vm.tape = xcalloc((size_t)tapeSize, 1);
@@ -98,7 +83,12 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
     vm.frameTop = cg->globalSize;
     vm.sp = 0;
     vm.csp = 0;
+    vm.jitTargets = jit.targets;
 
+#ifdef BFPP_PROFILE
+    executionStart = now_seconds();
+    bfpp_prepare_seconds = executionStart - profileStart;
+#endif
     for (;;) {
         Insn in;
         if (pc < 0 || pc >= cg->ncode)
@@ -106,16 +96,18 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
         if (jit.active && jit.entries[pc]) {
             int next = jit.enter(&vm, (const unsigned char *)jit.memory + jit.labels[pc]);
             vm.jitCalls++;
-            if (next < 0) {
+            if (next < 0 && vm.jitError) {
                 const char *errors[] = { "invalid JIT exit", "value stack underflow",
                                          "value stack overflow", "local variable address out of range" };
                 runtime_error(cg->code[-next - 1].line,
                               "%s", errors[vm.jitError >= 1 && vm.jitError <= 3 ? vm.jitError : 0]);
             }
-            pc = next;
-            continue;
-        }
-        in = code[pc];
+            if (next >= 0) { pc = next; continue; }
+            /* Deoptimization executes one original instruction, never a fused
+             * instruction and never immediately re-enters the failing block. */
+            pc = -next - 1;
+            in = cg->code[pc];
+        } else in = code[pc];
 
         if (trace)
             fprintf(stderr, "%04d %-8s a=%-5d b=%-5d dp=%-6d cell=%u sp=%d\n",
@@ -131,6 +123,9 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
         case OP_HALT:
             if (ferror(stdout) || fflush(stdout) == EOF)
                 runtime_error(in.line, "cannot write stdout");
+#ifdef BFPP_PROFILE
+            bfpp_execute_seconds = now_seconds() - executionStart;
+#endif
             if (stats && jitRequested)
                 fprintf(stderr, "stats: jit=%s reason=%s native_bytes=%zu native_instructions=%d calls=%lld native_steps=%lld\n",
                         jit.active ? "on" : "off", jit.reason, jit.bytes,
@@ -141,7 +136,7 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
             free(vm.vars);
             free(vm.vstk);
             free(vm.cstk);
-            if (code != cg->code) free(code);
+            execution_destroy(&plan, cg);
             return steps;
 
         case OP_TADD:
@@ -207,27 +202,35 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
             pc++;
             break;
 
-        case VM_GADDI: case VM_LADDI:
-        case VM_GLOADADD: case VM_LLOADADD: {
-            int local = in.op == VM_LADDI || in.op == VM_LLOADADD;
-            int store = in.op == VM_GADDI || in.op == VM_LADDI;
-            int addr = in.a + (local ? vm.fp : 0);
+        case EX_GBINARY: case EX_LBINARY: {
+            int local = in.op == EX_LBINARY;
+            int store = (in.b >> 16) & 1, op = (in.b >> 8) & 255;
+            int addr = in.a + (local ? vm.fp : 0), value, rhs = in.b & 255;
             if (addr < (local ? vm.fp : 0) || addr >= MAX_CELLS)
-                runtime_error(in.line, "%s variable address out of range",
-                              local ? "local" : "global");
-            /* Preserve the two original PUSH operations' overflow checks. */
+                runtime_error(in.line, "%s variable address out of range", local ? "local" : "global");
             if (vm.sp >= MAX_VSTACK - 1)
-                runtime_error(code[pc + (vm.sp < MAX_VSTACK)].line,
-                              "value stack overflow");
-            if (store) {
-                vm.vars[addr] = (uint8_t)(vm.vars[addr] + in.b);
-                pc += 4;
-                if (stats) steps += 3;
-            } else {
-                vm_push(&vm, vm.vars[addr] + in.b, in.line);
-                pc += 3;
-                if (stats) steps += 2;
+                runtime_error(cg->code[pc + (vm.sp < MAX_VSTACK)].line, "value stack overflow");
+            value = vm.vars[addr];
+            switch (op) {
+            case OP_VADD: value += rhs; break;
+            case OP_VSUB: value -= rhs; break;
+            case OP_VMUL: value *= rhs; break;
+            case OP_VDIV: case OP_VMOD:
+                if (!rhs) runtime_error(cg->code[pc + 2].line,
+                                        op == OP_VDIV ? "division by zero" : "division by zero (modulo)");
+                value = op == OP_VDIV ? value / rhs : value % rhs; break;
+            case OP_CEQ: value = value == rhs; break;
+            case OP_CNE: value = value != rhs; break;
+            case OP_CLT: value = value < rhs; break;
+            case OP_CLE: value = value <= rhs; break;
+            case OP_CGT: value = value > rhs; break;
+            case OP_CGE: value = value >= rhs; break;
+            default: runtime_error(in.line, "invalid execution instruction");
             }
+            if (store) vm.vars[addr] = (uint8_t)value;
+            else vm_push(&vm, value, in.line);
+            pc += store ? 4 : 3;
+            if (stats) steps += store ? 3 : 2;
             break;
         }
 
@@ -546,7 +549,14 @@ long long vm_run(Program *cg, int tapeSize, int trace, long long maxSteps,
         }
 
         case OP_PRINTC:
-            if (!trace && !maxSteps) {
+            if (fast && plan.literal) {
+                int n = plan.literalEnd[pc] - pc;
+                if (n > 1024) n = 1024;
+                if (fwrite(plan.literal + pc, 1, (size_t)n, stdout) != (size_t)n)
+                    runtime_error(in.line, "cannot write stdout");
+                pc += n;
+                if (stats) steps += n - 1;
+            } else if (fast) {
                 unsigned char buf[1024];
                 int n = 0;
                 do {

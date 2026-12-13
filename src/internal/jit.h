@@ -10,14 +10,20 @@
 #define BFPP_JIT_X64 0
 #endif
 
+#ifndef JIT_MAX_BYTES
 #define JIT_MAX_BYTES (16u * 1024u * 1024u)
+#endif
+#ifndef JIT_MAX_INSNS
 #define JIT_MAX_INSNS 65536
+
+#endif
 
 typedef int (*JitFn)(VM *, const void *);
 typedef struct {
     void *memory;
     size_t bytes, *labels;
     unsigned char *entries;
+    const void **targets;
     JitFn enter;
     int active, emitted;
     const char *reason;
