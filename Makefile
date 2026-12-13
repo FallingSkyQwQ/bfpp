@@ -17,7 +17,7 @@ OBJECTS := $(patsubst src/%.c,build/%.o,$(SOURCES))
 DEPS := $(OBJECTS:.o=.d)
 INCLUDES := -Iinclude -Isrc
 
-.PHONY: all test test-jit bench bench-jit clean
+.PHONY: all test test-vm test-jit bench bench-jit clean
 .DELETE_ON_ERROR:
 all: $(BIN)
 
@@ -36,6 +36,9 @@ endif
 
 test: $(BIN)
 	$(PYTHON) tests/run_tests.py ./$(BIN)
+
+test-vm: $(BIN)
+	$(PYTHON) tests/run_tests.py ./$(BIN) --no-jit
 
 test-jit: $(BIN)
 	$(PYTHON) tests/run_tests.py ./$(BIN) --jit

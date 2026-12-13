@@ -12,7 +12,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 JIT_MODE = "--jit" in sys.argv
+VM_MODE = "--no-jit" in sys.argv
 if JIT_MODE: sys.argv.remove("--jit")
+if VM_MODE: sys.argv.remove("--no-jit")
+if JIT_MODE and VM_MODE: raise SystemExit("choose either --jit or --no-jit")
 BIN = Path(sys.argv.pop(1) if len(sys.argv) > 1 else
            os.environ.get("BIN", ROOT / ("bfpp.exe" if os.name == "nt" else "bfpp"))).resolve()
 
@@ -32,10 +35,13 @@ class Regression(unittest.TestCase):
         self.dir = Path(self.tmp.name)
 
     def call(self, *args, input=b"", cwd=ROOT, jit=None):
-        if JIT_MODE and jit is not False and "--jit" not in args and args and \
-           str(args[0]) not in ("check", "build", "disasm", "--help", "--version"):
-            at = args.index("--") if "--" in args else len(args)
-            args = (*args[:at], "--jit", *args[at:])
+        runtime = args and str(args[0]) not in ("check", "build", "disasm", "--help", "-h", "--version", "-v")
+        if runtime and "--jit" not in args and "--no-jit" not in args:
+            mode = "--no-jit" if jit is False or (jit is None and VM_MODE) else \
+                   "--jit" if jit is True or JIT_MODE else None
+            if mode:
+                at = args.index("--") if "--" in args else len(args)
+                args = (*args[:at], mode, *args[at:])
         return subprocess.run([str(BIN), *map(str, args)], input=input,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               cwd=cwd, timeout=15)
@@ -307,6 +313,20 @@ class Regression(unittest.TestCase):
         for r in results: self.success(r, b"145")
         counts = [r.stderr.split(b"steps=")[-1].strip() for r in results]
         self.assertEqual(len(set(counts)), 1)
+
+    def test_jit_is_default_and_can_be_disabled(self):
+        p = self.source('$x=0; @ $i=0 -> 3 { $x+=1; } &putint($x);')
+        default = subprocess.run([str(BIN), "run", str(p), "--stats"], input=b"",
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        self.success(default, b"3")
+        self.assertIn(b"stats: jit=", default.stderr)
+        off = self.call("run", p, "--no-jit", "--stats")
+        self.success(off, b"3")
+        self.assertNotIn(b"stats: jit=", off.stderr)
+        self.success(self.call("run", p, "--no-jit", "--jit"), b"3")
+        last_off = self.call("run", p, "--jit", "--no-jit", "--stats")
+        self.success(last_off, b"3")
+        self.assertNotIn(b"stats: jit=", last_off.stderr)
 
     def test_jit_execution_and_stats(self):
         source = self.source('$x=0; @ $i=0 -> 200 { $x+=3; $x*=$i+1; } &putint($x);')

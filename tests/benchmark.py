@@ -23,7 +23,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", type=Path)
-    parser.add_argument("--jit", action="store_true", help="enable JIT on the candidate only")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--jit", action="store_true", help="compare candidate JIT against baseline VM")
+    modes.add_argument("--no-jit", action="store_true", help="benchmark the interpreter")
     parser.add_argument("--repeat", type=int, default=5)
     args = parser.parse_args()
     if args.repeat < 1:
@@ -31,6 +33,8 @@ def main():
     binaries = {"candidate": args.binary.resolve()}
     if args.baseline:
         binaries = {"baseline": args.baseline.resolve(), **binaries}
+    supports_no_jit = {label: b"--no-jit" in run(binary, ("--help",), capture=True)[1]
+                       for label, binary in binaries.items()}
     workloads = {
         "symbols-20000 (compile+run)": ("run", "\n".join(f"$v{i}={i % 256};" for i in range(20000)) + "&putint($v19999);"),
         "functions-5000 (compile+run)": ("run", "\n".join(f"!f{i}() {{ ~ {i % 256}; }}" for i in range(5000)) + "&putint(&f4999());"),
@@ -51,7 +55,11 @@ def main():
                 if command == "exec":
                     target = tmp / f"case{index}-{label}.bfc"
                     run(binary, ("build", path, "-o", target))
-                commands[label] = (command, target, *( ("--jit",) if args.jit and label == "candidate" else () ))
+                flags = ()
+                if label == "candidate" and args.jit: flags = ("--jit",)
+                elif args.no_jit or (label == "baseline" and args.jit):
+                    if supports_no_jit[label]: flags = ("--no-jit",)
+                commands[label] = (command, target, *flags)
                 _, outputs[label] = run(binary, commands[label], capture=True)
             if len(set(outputs.values())) != 1:
                 raise RuntimeError(f"{name}: baseline/candidate output mismatch")

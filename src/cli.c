@@ -45,10 +45,10 @@ static void usage(FILE *out)
     fprintf(out, "bfpp %s - Brainfuck++ compiler and bytecode VM\n\n",
             BFPP_VERSION);
     fputs("usage:\n"
-          "  bfpp [run] <file.bfpp|-> [-t] [--tape N] [--max-steps N] [-O0] [--stats] [--jit]\n"
+          "  bfpp [run] <file.bfpp|-> [-t] [--tape N] [--max-steps N] [-O0] [--stats] [--no-jit]\n"
           "  bfpp check <file.bfpp|-> [-O0] [--stats]\n"
           "  bfpp build <file.bfpp|-> [-o out.bfc|-] [-O0] [--stats]\n"
-          "  bfpp exec <file.bfc> [-t] [--tape N] [--max-steps N] [--stats] [--jit]\n"
+          "  bfpp exec <file.bfc> [-t] [--tape N] [--max-steps N] [--stats] [--no-jit]\n"
           "  bfpp disasm <file.bfpp|file.bfc|-> [-O0]\n"
           "  bfpp -h | --help | -v | --version\n\n"
           "options:\n"
@@ -59,7 +59,8 @@ static void usage(FILE *out)
           "  -O0           disable BF loop and no-op optimizations\n"
           "  -o FILE       output path for build (- = binary stdout)\n"
           "  --stats       compilation/load and execution statistics on stderr\n"
-          "  --jit         optional x86-64 scalar/control-flow JIT (VM fallback)\n"
+          "  --jit         enable x86-64 JIT (default; VM fallback)\n"
+          "  --no-jit      use the bytecode interpreter\n"
           "  --            treat remaining arguments as filenames\n"
           "  -             read source from stdin (runtime input then reaches EOF)\n", out);
 }
@@ -84,7 +85,7 @@ static int parse_int_opt(const char *s, long long *out)
 int main(int argc, char **argv)
 {
     const char *cmd = "run", *file = NULL, *out = NULL;
-    int tapeSize = DEFAULT_TAPE, trace = 0, opt = 1, stats = 0, jit = 0;
+    int tapeSize = DEFAULT_TAPE, trace = 0, opt = 1, stats = 0, jit = 1;
     int i, first = 1, positional = 0, runtimeOpts = 0;
     long long maxSteps = 0;
     Program *cg;
@@ -120,6 +121,9 @@ int main(int argc, char **argv)
             stats = 1;
         } else if (!positional && !strcmp(a, "--jit")) {
             jit = 1;
+            runtimeOpts = 1;
+        } else if (!positional && !strcmp(a, "--no-jit")) {
+            jit = 0;
             runtimeOpts = 1;
         } else if (!positional && !strcmp(a, "-o")) {
             if (i + 1 >= argc || out) {

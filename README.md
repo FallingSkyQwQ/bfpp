@@ -15,7 +15,7 @@ make
 
 Windows 使用 GNU Make：`mingw32-make`，生成 `bfpp.exe`。
 
-`--jit` 启用可选 x86-64 JIT（不支持的指令回退 VM）；`--help` 查看全部选项；`--stats` 显示耗时，`-t` 跟踪指令，`-O0` 关闭 BF 优化。`--tape N` 设置纸带大小，`--max-steps N` 限制执行步数；`-` 读取 stdin 源码，`build -o -` 输出字节码。
+默认开启 x86-64 JIT，不适用时自动回退 VM；`--no-jit` 手动关闭。`--help` 查看全部选项；`--stats` 显示耗时，`-t` 跟踪指令，`-O0` 关闭 BF 优化。`--tape N` 设置纸带大小，`--max-steps N` 限制执行步数；`-` 读取 stdin 源码，`build -o -` 输出字节码。
 
 ## 开发
 
@@ -23,7 +23,7 @@ Windows 使用 GNU Make：`mingw32-make`，生成 `bfpp.exe`。
 
 ```sh
 make test
-make test-jit
+make test-vm
 make bench
 make bench-jit
 # 无 make 时：python tests/run_tests.py ./bfpp.exe
