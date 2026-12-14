@@ -218,6 +218,40 @@ static int block_op(int op)
            (op >= OP_VADD && op <= OP_CGE && op != OP_VDIV && op != OP_VMOD) ||
            op == OP_JMP || op == OP_JZ || op == OP_JNZ;
 }
+/* Array indexing joins blocks when its static extent is provably in range,
+ * so the runtime check reduces to the index bound alone. */
+static int block_insn(Program *p, int i)
+{
+    int op = p->code[i].op;
+    if (op == OP_LOADGIDX || op == OP_STOREGIDX || op == OP_LOADLIDX || op == OP_STORELIDX) {
+        int64_t extent = (int64_t)p->code[i].a + (int64_t)p->code[i].b;
+        return p->code[i].a >= 0 && p->code[i].b > 0 && extent <= MAX_CELLS;
+    }
+    return block_op(op);
+}
+static int leaf_op(int op)
+{
+    return op == OP_PUSH || op == OP_LOADG || op == OP_LOADL;
+}
+/* [load/imm, load/imm, compare, JZ/JNZ] leaves no value behind and branches
+ * directly on the compare flags, skipping the boolean round trip. */
+static int compare_branch(Insn *in)
+{
+    return leaf_op(in[0].op) && leaf_op(in[1].op) &&
+           in[2].op >= OP_CEQ && in[2].op <= OP_CGE &&
+           (in[3].op == OP_JZ || in[3].op == OP_JNZ);
+}
+static int branch_condition(int compare, int taken)
+{
+    switch (compare) {
+    case OP_CEQ: return taken ? 0x84 : 0x85;
+    case OP_CNE: return taken ? 0x85 : 0x84;
+    case OP_CLT: return taken ? 0x8c : 0x8d;
+    case OP_CLE: return taken ? 0x8e : 0x8f;
+    case OP_CGT: return taken ? 0x8f : 0x8e;
+    default:     return taken ? 0x8d : 0x8c; /* OP_CGE */
+    }
+}
 static void block_stack(JitBuffer *b, int store, int depth)
 {
     JIT_BYTES(b, 0x43, store ? 0x89 : 0x8b, 0x84, 0x99);
@@ -248,21 +282,361 @@ static void block_binary(JitBuffer *b, int op)
     if (condition) JIT_BYTES(b, 0x39, 0xd0, 0x0f, condition, 0xc0, 0x0f, 0xb6, 0xc0);
     else JIT_BYTES(b, 0x0f, 0xb6, 0xc0);
 }
+/* Load one operand into eax, reusing a value forwarded by the previous
+ * in-block store when it provably still matches. */
+static void block_load_eax(JitBuffer *b, Insn *in, int pc, int fwdKind, int fwdA)
+{
+    if (in->op == OP_PUSH) { JIT_BYTES(b, 0xb8); jit_u32(b, (uint32_t)(in->a & 255)); return; }
+    if (in->op == OP_LOADG) {
+        if (fwdKind == 1 && fwdA == in->a) return;
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a);
+        return;
+    }
+    if (fwdKind == 2 && fwdA == in->a) return;
+    JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, fp));
+    JIT_BYTES(b, 0x81, 0xc1); jit_u32(b, (uint32_t)in->a);
+    JIT_BYTES(b, 0x81, 0xf9); jit_u32(b, MAX_CELLS);
+    jit_guard(b, 0x82, pc, 3);
+    JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08);
+}
+static void block_compare(JitBuffer *b, Insn *in, int pc, int fwdKind, int fwdA, int stats)
+{
+    block_load_eax(b, &in[0], pc, fwdKind, fwdA);
+    if (in[1].op == OP_PUSH) { JIT_BYTES(b, 0x3d); jit_u32(b, (uint32_t)(in[1].a & 255)); }
+    else if (in[1].op == OP_LOADG) {
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x90); jit_u32(b, (uint32_t)in[1].a);
+        JIT_BYTES(b, 0x39, 0xd0);
+    } else {
+        JIT_BYTES(b, 0x41, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, fp));
+        JIT_BYTES(b, 0x81, 0xc2); jit_u32(b, (uint32_t)in[1].a);
+        JIT_BYTES(b, 0x81, 0xfa); jit_u32(b, MAX_CELLS);
+        jit_guard(b, 0x82, pc, 3);
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x14, 0x10);
+        JIT_BYTES(b, 0x39, 0xd0);
+    }
+    jit_count(b, stats, 4);
+    jit_branch(b, branch_condition(in[2].op, in[3].op == OP_JNZ), in[3].a);
+}
+/* Shallow expression trees evaluate straight into registers: leaves load
+ * into the target register and fold immediates into the combining op. */
+#define TREE_MAX 5
+typedef struct { int op, a, l, r; } TNode;
+static int tree_match(Insn *code, int i, int end, TNode nodes[TREE_MAX], int *tlen, int *store)
+{
+    int stack[TREE_MAX], ns = 0, nn = 0, j = i;
+    while (j < end && j - i < TREE_MAX) {
+        int op = code[j].op;
+        if (leaf_op(op)) {
+            if (nn >= TREE_MAX) return 0;
+            nodes[nn].op = op; nodes[nn].a = code[j].a;
+            nodes[nn].l = nodes[nn].r = -1;
+            stack[ns++] = nn++;
+        } else if ((op >= OP_VADD && op <= OP_VMUL) || (op >= OP_CEQ && op <= OP_CGE)) {
+            int l, r;
+            if (ns < 2 || nn >= TREE_MAX) return 0;
+            r = stack[--ns]; l = stack[--ns];
+            nodes[nn].op = op; nodes[nn].a = 0;
+            nodes[nn].l = l; nodes[nn].r = r;
+            stack[ns++] = nn++;
+        } else break;
+        j++;
+    }
+    if (ns != 1 || j - i < 3) return 0;
+    *tlen = j - i;
+    *store = 0;
+    if (j < end && (code[j].op == OP_STOREG || code[j].op == OP_STOREL)) *store = 1;
+    return 1;
+}
+/* Register slots used by tree evaluation: eax, edx, ecx. Inner nodes only
+ * target eax or edx; ecx holds at most a right-most leaf. */
+static int other_reg(int reg)
+{
+    return reg == 0 ? 1 : 2;
+}
+static int tree_eval(JitBuffer *b, TNode *nodes, int idx, int reg, int pc, int fwdKind, int fwdA);
+
+static int tree_leaf(JitBuffer *b, TNode *n, int reg, int pc, int fwdKind, int fwdA)
+{
+    if (n->op == OP_PUSH) {
+        JIT_BYTES(b, reg == 0 ? 0xb8 : reg == 1 ? 0xba : 0xb9);
+        jit_u32(b, (uint32_t)(n->a & 255));
+    } else if (n->op == OP_LOADG) {
+        if (reg == 0) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)n->a); }
+        else if (reg == 1) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x90); jit_u32(b, (uint32_t)n->a); }
+        else { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x88); jit_u32(b, (uint32_t)n->a); }
+    } else { /* OP_LOADL: fp-relative; needs ecx as the address register */
+        if (reg != 0 && reg != 1) return 0;
+        if (reg == 0) {
+            if (fwdKind == 2 && fwdA == n->a) return 1;
+            block_local(b, n, pc);
+            JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08); /* movzx eax,[r8+rcx] */
+        } else {
+            JIT_BYTES(b, 0x41, 0x8b, 0x8a); jit_u32(b, (uint32_t)offsetof(VM, fp));
+            JIT_BYTES(b, 0x81, 0xc1); jit_u32(b, (uint32_t)n->a);
+            JIT_BYTES(b, 0x81, 0xf9); jit_u32(b, MAX_CELLS);
+            jit_guard(b, 0x82, pc, 3);
+            JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x14, 0x08); /* movzx edx,[r8+rcx] */
+        }
+    }
+    return 1;
+}
+static int tree_eval(JitBuffer *b, TNode *nodes, int idx, int reg, int pc, int fwdKind, int fwdA)
+{
+    TNode *n = &nodes[idx];
+    int other, condition = 0, immfold;
+    if (n->l < 0) return tree_leaf(b, n, reg, pc, fwdKind, fwdA);
+    if (reg == 2) return 0; /* inner nodes stay in eax/edx */
+    if (!tree_eval(b, nodes, n->l, reg, pc, fwdKind, fwdA)) return 0;
+    other = other_reg(reg);
+    immfold = nodes[n->r].l < 0 && nodes[n->r].op == OP_PUSH;
+    if (immfold) {
+        unsigned char imm = (unsigned char)(nodes[n->r].a & 255);
+        switch (n->op) {
+        case OP_VADD: JIT_BYTES(b, 0x83, reg == 0 ? 0xc0 : 0xc2, imm); break;
+        case OP_VSUB: JIT_BYTES(b, 0x83, reg == 0 ? 0xe8 : 0xea, imm); break;
+        case OP_VMUL: JIT_BYTES(b, 0x6b, reg == 0 ? 0xc0 : 0xd2, imm); break;
+        default:
+            if (reg == 0) { JIT_BYTES(b, 0x3d); jit_u32(b, (unsigned)imm); }
+            else { JIT_BYTES(b, 0x81, 0xfa); jit_u32(b, (unsigned)imm); }
+            break;
+        }
+    } else {
+        if (!tree_eval(b, nodes, n->r, other, pc, 0, 0)) return 0;
+        switch (n->op) {
+        case OP_VADD: JIT_BYTES(b, 0x01, reg == 0 ? 0xd0 : 0xca); break;
+        case OP_VSUB: JIT_BYTES(b, 0x29, reg == 0 ? 0xd0 : 0xca); break;
+        case OP_VMUL: JIT_BYTES(b, 0x0f, 0xaf, reg == 0 ? 0xc2 : 0xca); break;
+        default: break; /* compares emit cmp below */
+        }
+    }
+    switch (n->op) {
+    case OP_CEQ: condition = 0x94; break;
+    case OP_CNE: condition = 0x95; break;
+    case OP_CLT: condition = 0x9c; break;
+    case OP_CLE: condition = 0x9e; break;
+    case OP_CGT: condition = 0x9f; break;
+    case OP_CGE: condition = 0x9d; break;
+    }
+    if (condition) {
+        if (!immfold) JIT_BYTES(b, 0x39, reg == 0 ? 0xd0 : 0xca);
+        JIT_BYTES(b, 0x0f, condition, reg == 0 ? 0xc0 : 0xc2);
+    }
+    JIT_BYTES(b, 0x0f, 0xb6, reg == 0 ? 0xc0 : 0xd2);
+    return 1;
+}
+/* In-block emission state: depth is the net stack delta since entry, cached
+ * marks the top value held in eax, and fwd* forward the value most recently
+ * stored to vars so the matching reload (or rotated loop check) is free. */
+typedef struct {
+    JitBuffer *b;
+    Program *p;
+    int stats;
+    int depth, cached, fwdKind, fwdA, pending;
+} Emit;
+
+static int tree_check(TNode *nodes, int idx, int reg)
+{
+    TNode *n = &nodes[idx];
+    if (n->l < 0) return n->op != OP_LOADL || reg == 0 || reg == 1;
+    if (reg == 2) return 0;
+    return tree_check(nodes, n->l, reg) && tree_check(nodes, n->r, other_reg(reg));
+}
+
+static void emit_array_load(Emit *e, Insn *in, int i)
+{
+    JitBuffer *b = e->b;
+    if (!e->cached) block_stack(b, 0, e->depth);        /* index -> eax */
+    JIT_BYTES(b, 0x3d); jit_u32(b, (uint32_t)in->b);     /* cmp eax, size */
+    jit_guard(b, 0x82, i, 0);
+    if (in->op == OP_LOADGIDX) {
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x84, 0x00); jit_u32(b, (uint32_t)in->a);
+    } else {
+        JIT_BYTES(b, 0x41, 0x8b, 0x92); jit_u32(b, (uint32_t)offsetof(VM, fp));
+        JIT_BYTES(b, 0x81, 0xc2); jit_u32(b, (uint32_t)in->a);
+        JIT_BYTES(b, 0x01, 0xc2);                        /* add edx, eax */
+        JIT_BYTES(b, 0x81, 0xfa); jit_u32(b, MAX_CELLS);
+        jit_guard(b, 0x82, i, 3);
+        JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x10);      /* movzx eax,[r8+rdx] */
+    }
+    e->cached = 1;
+}
+static void emit_array_store(Emit *e, Insn *in, int i)
+{
+    JitBuffer *b = e->b;
+    if (!e->cached) block_stack(b, 0, e->depth);         /* value -> eax */
+    JIT_BYTES(b, 0x43, 0x8b, 0x94, 0x99); jit_u32(b, (uint32_t)((e->depth - 2) * 4)); /* index -> edx */
+    JIT_BYTES(b, 0x3d); jit_u32(b, (uint32_t)in->b);     /* cmp edx, size */
+    jit_guard(b, 0x82, i, 0);
+    if (in->op == OP_STOREGIDX) {
+        JIT_BYTES(b, 0x41, 0x88, 0x84, 0x10); jit_u32(b, (uint32_t)in->a);
+    } else {
+        JIT_BYTES(b, 0x41, 0x03, 0x92); jit_u32(b, (uint32_t)offsetof(VM, fp));
+        JIT_BYTES(b, 0x81, 0xc2); jit_u32(b, (uint32_t)in->a);
+        JIT_BYTES(b, 0x81, 0xfa); jit_u32(b, MAX_CELLS);
+        jit_guard(b, 0x82, i, 3);
+        JIT_BYTES(b, 0x41, 0x88, 0x04, 0x10);            /* mov [r8+rdx],al */
+    }
+    e->depth -= 2;
+    e->cached = 0;
+    e->fwdKind = 0;
+}
+
+/* Emit the block insns in [from, to); terminator jumps are handled by the
+ * caller. keepTail lets the final simple store keep its value in eax for the
+ * rotated loop check that follows. */
+static void emit_range(Emit *e, int from, int to, int keepTail)
+{
+    JitBuffer *b = e->b;
+    Insn *code = e->p->code;
+    int i;
+    for (i = from; i < to; i++) {
+        Insn *in = &code[i];
+        int op = in->op;
+        int fwdK = e->fwdKind, fwdA = e->fwdA;
+        e->fwdKind = 0;
+        if (i + 3 < to && compare_branch(in)) {
+            if (e->cached) block_stack(b, 1, e->depth);
+            jit_count(b, e->stats, e->pending);
+            e->pending = 0;
+            block_compare(b, in, i, fwdK, fwdA, e->stats);
+            i += 3;
+            continue;
+        }
+        {
+            TNode nodes[TREE_MAX];
+            int tlen = 0, store = 0, nn = 0;
+            if (i + 2 < to && tree_match(code, i, to, nodes, &tlen, &store, &nn) &&
+                tree_check(nodes, nn - 1, 0)) {
+                int storeOp = store ? code[i + tlen].op : 0;
+                int storeA = store ? code[i + tlen].a : 0;
+                int simple = store && tlen == 3 &&
+                             (nodes[2].op == OP_VADD || nodes[2].op == OP_VSUB) &&
+                             nodes[1].op == OP_PUSH && nodes[0].a == storeA &&
+                             ((nodes[0].op == OP_LOADG && storeOp == OP_STOREG) ||
+                              (nodes[0].op == OP_LOADL && storeOp == OP_STOREL));
+                if (simple) {
+                    int consumer = keepTail ||
+                        (i + 4 < to && (code[i + 4].op == OP_LOADG || code[i + 4].op == OP_LOADL) &&
+                         code[i + 4].a == storeA);
+                    if (consumer) {
+                        if (e->cached) block_stack(b, 1, e->depth);
+                        if (nodes[0].op == OP_LOADG) {
+                            if (!(fwdK == 1 && fwdA == storeA)) {
+                                JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)storeA);
+                            }
+                            JIT_BYTES(b, nodes[2].op == OP_VSUB ? 0x83 : 0x83,
+                                      nodes[2].op == OP_VSUB ? 0xe8 : 0xc0,
+                                      (unsigned char)(nodes[1].a & 255));
+                            JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)storeA);
+                            e->fwdKind = 1;
+                        } else {
+                            if (!(fwdK == 2 && fwdA == storeA)) {
+                                block_local(b, in, i);
+                                JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08);
+                            }
+                            JIT_BYTES(b, 0x83, nodes[2].op == OP_VSUB ? 0xe8 : 0xc0,
+                                      (unsigned char)(nodes[1].a & 255));
+                            block_local(b, &code[i + tlen], i);
+                            JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08);
+                            e->fwdKind = 2;
+                        }
+                        e->fwdA = storeA;
+                    } else {
+                        int delta = nodes[1].a & 255;
+                        if (nodes[2].op == OP_VSUB) delta = -delta;
+                        if (storeOp == OP_STOREL) {
+                            block_local(b, in, i);
+                            JIT_BYTES(b, 0x41, 0x80, 0x04, 0x08, (unsigned char)delta);
+                        } else {
+                            JIT_BYTES(b, 0x41, 0x80, 0x80); jit_u32(b, (uint32_t)storeA);
+                            JIT_BYTES(b, (unsigned char)delta);
+                        }
+                    }
+                    e->pending += 4;
+                    i += 3;
+                    continue;
+                }
+                if (e->cached) block_stack(b, 1, e->depth);
+                tree_eval(b, nodes, nn - 1, 0, i, fwdK, fwdA);
+                if (store) {
+                    if (storeOp == OP_STOREG) {
+                        JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)storeA);
+                        e->fwdKind = 1;
+                    } else {
+                        block_local(b, &code[i + tlen], i);
+                        JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08);
+                        e->fwdKind = 2;
+                    }
+                    e->fwdA = storeA;
+                } else { e->cached = 1; e->depth++; }
+                e->pending += tlen + store;
+                i += tlen + store - 1;
+                continue;
+            }
+        }
+        if (op == OP_PUSH || op == OP_LOADG || op == OP_LOADL || op == OP_DUP) {
+            if (e->cached) block_stack(b, 1, e->depth);
+            if (op == OP_PUSH) { JIT_BYTES(b, 0xb8); jit_u32(b, (uint32_t)(in->a & 255)); }
+            else if (op == OP_LOADG) {
+                if (!(fwdK == 1 && fwdA == in->a)) {
+                    JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a);
+                }
+            } else if (op == OP_LOADL) {
+                if (!(fwdK == 2 && fwdA == in->a)) {
+                    block_local(b, in, i);
+                    JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08);
+                }
+            } else if (!e->cached) block_stack(b, 0, e->depth);
+            e->depth++; e->cached = 1; e->pending++;
+        } else if (op == OP_POP) { e->depth--; e->cached = 0; e->pending++; }
+        else if (op == OP_STOREG || op == OP_STOREL) {
+            if (!e->cached) block_stack(b, 0, e->depth);
+            if (op == OP_STOREG) { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); e->fwdKind = 1; }
+            else { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); e->fwdKind = 2; }
+            e->fwdA = in->a;
+            e->depth--; e->cached = 0; e->pending++;
+        } else if (op == OP_LOADGIDX || op == OP_LOADLIDX) {
+            emit_array_load(e, in, i);
+            e->pending++;
+        } else if (op == OP_STOREGIDX || op == OP_STORELIDX) {
+            emit_array_store(e, in, i);
+            e->pending++;
+        } else if (execution_binary(op)) {
+            if (!e->cached) block_stack(b, 0, e->depth);
+            JIT_BYTES(b, 0x89, 0xc2);
+            block_stack(b, 0, e->depth - 1);
+            block_binary(b, op);
+            e->depth--; e->cached = 1; e->pending++;
+        } else if (op == OP_VNEG || op == OP_VNOT) {
+            if (!e->cached) block_stack(b, 0, e->depth);
+            if (op == OP_VNEG) JIT_BYTES(b, 0xf7, 0xd8, 0x0f, 0xb6, 0xc0);
+            else JIT_BYTES(b, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0);
+            e->cached = 1; e->pending++;
+        }
+    }
+}
+
 static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int pc, int stats)
 {
-    int end = pc, depth = 0, need = 0, peak = 0, cached = 0, i;
-    while (end < p->ncode && end - pc < 128 && (end == pc || !heads[end]) && block_op(p->code[end].op)) {
+    int end = pc, depth = 0, need = 0, peak = 0;
+    Emit e;
+    while (end < p->ncode && end - pc < 128 && (end == pc || !heads[end]) && block_insn(p, end)) {
         int op = p->code[end].op, required = 0, change = 0;
         if (op == OP_PUSH || op == OP_LOADG || op == OP_LOADL) change = 1;
         else if (op == OP_DUP) { required = 1; change = 1; }
         else if (op == OP_STOREG || op == OP_STOREL || op == OP_POP || op == OP_JZ || op == OP_JNZ) { required = 1; change = -1; }
+        else if (op == OP_LOADGIDX || op == OP_LOADLIDX) required = 1;
+        else if (op == OP_STOREGIDX || op == OP_STORELIDX) { required = 2; change = -2; }
         else if (execution_binary(op)) { required = 2; change = -1; }
         else if (op == OP_VNEG || op == OP_VNOT) required = 1;
         if (required - depth > need) need = required - depth;
         depth += change;
         if (depth > peak) peak = depth;
         end++;
-        if (op == OP_JMP || op == OP_JZ || op == OP_JNZ) break;
+        if (op == OP_JMP) break;
+        if ((op == OP_JZ || op == OP_JNZ) &&
+            !(end >= 4 && end - 4 >= pc && compare_branch(p->code + end - 4)))
+            break;
     }
     if (end - pc < 4) return 0;
     if (need) {
@@ -273,82 +647,52 @@ static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int p
         JIT_BYTES(b, 0x41, 0x81, 0xfb); jit_u32(b, (uint32_t)(MAX_VSTACK - peak + 1));
         jit_guard(b, 0x82, pc, 0);
     }
-    depth = 0;
-    for (i = pc; i < end; i++) {
-        Insn *in = &p->code[i];
-        int op = in->op;
-        if ((op == OP_LOADG || op == OP_LOADL) && i + 2 < end &&
-            (in[1].op == OP_PUSH || in[1].op == OP_LOADG || in[1].op == OP_LOADL) &&
-            execution_binary(in[2].op) && in[2].op != OP_VDIV && in[2].op != OP_VMOD) {
-            int store = i + 3 < end && in[3].a == in->a &&
-                        in[3].op == (op == OP_LOADG ? OP_STOREG : OP_STOREL);
-            int bin = in[2].op, immediate = in[1].op == OP_PUSH;
-            if (cached) block_stack(b, 1, depth);
-            if (op == OP_LOADL) block_local(b, in, i);
-            if (store && immediate && (bin == OP_VADD || bin == OP_VSUB)) {
-                int delta = in[1].a & 255;
-                if (bin == OP_VSUB) delta = -delta;
-                if (op == OP_LOADL) JIT_BYTES(b, 0x41, 0x80, 0x04, 0x08, (unsigned char)delta);
-                else { JIT_BYTES(b, 0x41, 0x80, 0x80); jit_u32(b, (uint32_t)in->a); JIT_BYTES(b, (unsigned char)delta); }
-            } else {
-                if (op == OP_LOADL) JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08);
-                else { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a); }
-                if (immediate) { JIT_BYTES(b, 0xba); jit_u32(b, (uint32_t)(in[1].a & 255)); }
-                else if (in[1].op == OP_LOADG) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x90); jit_u32(b, (uint32_t)in[1].a); }
-                else { block_local(b, in + 1, i + 1); JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x14, 0x08); }
-                block_binary(b, bin);
-                if (store) {
-                    if (op == OP_LOADL) { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); }
-                    else { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
-                }
-            }
-            cached = !store;
-            depth += !store;
-            i += store ? 3 : 2;
-        } else if (op == OP_PUSH || op == OP_LOADG || op == OP_LOADL || op == OP_DUP) {
-            if (cached) block_stack(b, 1, depth);
-            if (op == OP_PUSH) { JIT_BYTES(b, 0xb8); jit_u32(b, (uint32_t)(in->a & 255)); }
-            else if (op == OP_LOADG) { JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x80); jit_u32(b, (uint32_t)in->a); }
-            else if (op == OP_LOADL) { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0x04, 0x08); }
-            else if (!cached) block_stack(b, 0, depth);
-            depth++; cached = 1;
-        } else if (op == OP_POP) { depth--; cached = 0; }
-        else if (op == OP_STOREG || op == OP_STOREL) {
-            if (!cached) block_stack(b, 0, depth);
-            if (op == OP_STOREG) { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
-            else { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); }
-            depth--; cached = 0;
-        } else if (execution_binary(op)) {
-            if (!cached) block_stack(b, 0, depth);
-            JIT_BYTES(b, 0x89, 0xc2);
-            block_stack(b, 0, depth - 1);
-            block_binary(b, op);
-            depth--; cached = 1;
-        } else if (op == OP_VNEG || op == OP_VNOT) {
-            if (!cached) block_stack(b, 0, depth);
-            if (op == OP_VNEG) JIT_BYTES(b, 0xf7, 0xd8, 0x0f, 0xb6, 0xc0);
-            else JIT_BYTES(b, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0);
-            cached = 1;
-        } else {
-            if (op != OP_JMP) {
-                if (!cached) block_stack(b, 0, depth);
-                depth--; cached = 0;
-            }
-            if (cached) block_stack(b, 1, depth);
-            if (depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)depth); }
-            jit_count(b, stats, end - pc);
-            if (op == OP_JMP) jit_branch(b, 0, in->a);
-            else {
-                JIT_BYTES(b, 0x85, 0xc0);
-                jit_branch(b, op == OP_JZ ? 0x84 : 0x85, in->a);
-                jit_branch(b, 0, i + 1);
-            }
-            return 1;
-        }
+    e.b = b; e.p = p; e.stats = stats;
+    e.depth = 0; e.cached = 0; e.fwdKind = 0; e.fwdA = 0; e.pending = 0;
+    /* Self-loop rotation: [check; body; JMP back] becomes an entry copy
+     * followed by a peeled [check; body; back] copy with no re-guarding.
+     * A zero net stack delta keeps the peeled copy guard-free. */
+    if (end - pc >= 6 && p->code[end - 1].op == OP_JMP && p->code[end - 1].a == pc &&
+        depth == 0 && compare_branch(p->code + pc)) {
+        size_t rotStart, at;
+        int backTaken = p->code[pc + 3].op == OP_JZ;
+        block_compare(b, p->code + pc, pc, 0, 0, stats);
+        e.pending = 0;
+        emit_range(&e, pc + 4, end - 1, 1);
+        jit_count(b, stats, e.pending + 1);
+        rotStart = b->n;
+        block_compare(b, p->code + pc, pc, e.fwdKind, e.fwdA, stats);
+        e.pending = 0; e.depth = 0; e.cached = 0; e.fwdKind = 0;
+        emit_range(&e, pc + 4, end - 1, 1);
+        jit_count(b, stats, e.pending + 1);
+        JIT_BYTES(b, 0x0f, branch_condition(p->code[pc + 2].op, backTaken));
+        at = b->n; jit_u32(b, 0);
+        jit_patch(b, at, rotStart);
+        return 1;
     }
-    if (cached) block_stack(b, 1, depth);
-    if (depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)depth); }
-    jit_count(b, stats, end - pc);
+    if (p->code[end - 1].op == OP_JMP || p->code[end - 1].op == OP_JZ || p->code[end - 1].op == OP_JNZ) {
+        Insn *in = &p->code[end - 1];
+        int op = in->op;
+        emit_range(&e, pc, end - 1, 0);
+        if (op != OP_JMP) {
+            if (!e.cached) block_stack(b, 0, e.depth);
+            e.depth--; e.cached = 0;
+        }
+        if (e.cached) block_stack(b, 1, e.depth);
+        if (e.depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)e.depth); }
+        jit_count(b, stats, e.pending + 1);
+        if (op == OP_JMP) jit_branch(b, 0, in->a);
+        else {
+            JIT_BYTES(b, 0x85, 0xc0);
+            jit_branch(b, op == OP_JZ ? 0x84 : 0x85, in->a);
+            jit_branch(b, 0, end);
+        }
+        return 1;
+    }
+    emit_range(&e, pc, end, 0);
+    if (e.cached) block_stack(b, 1, e.depth);
+    if (e.depth) { JIT_BYTES(b, 0x41, 0x81, 0xc3); jit_u32(b, (uint32_t)e.depth); }
+    jit_count(b, stats, e.pending);
     jit_branch(b, 0, end);
     return 1;
 }
