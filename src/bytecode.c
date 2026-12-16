@@ -177,9 +177,29 @@ static uint32_t rd_u32(Reader *r)
            ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
-static int32_t rd_i32(Reader *r)
+static void decode_insn(const unsigned char *p, Insn *in)
 {
-    return (int32_t)rd_u32(r);
+    in->op = p[0];
+    in->a = (int32_t)((uint32_t)p[1] | ((uint32_t)p[2] << 8) |
+                      ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24));
+    in->b = (int32_t)((uint32_t)p[5] | ((uint32_t)p[6] << 8) |
+                      ((uint32_t)p[7] << 16) | ((uint32_t)p[8] << 24));
+    in->line = (int32_t)((uint32_t)p[9] | ((uint32_t)p[10] << 8) |
+                         ((uint32_t)p[11] << 16) | ((uint32_t)p[12] << 24));
+}
+
+/* Decode straight from the read buffer when a full record is available; this
+ * avoids four library calls per instruction on large bytecode files. */
+static void rd_insn(Reader *r, Insn *in)
+{
+    if (r->length - r->pos >= 13) {
+        decode_insn(r->data + r->pos, in);
+        r->pos += 13;
+    } else {
+        unsigned char record[13];
+        rd_bytes(r, record, 13);
+        decode_insn(record, in);
+    }
 }
 
 static void invalid_bfc(const char *path, const char *detail)
@@ -312,19 +332,15 @@ Program *load_bfc(const char *path)
     }
 
     cg->ncode = (int)ncode;
-    cg->code = xcalloc(ncode ? ncode : 1, sizeof(Insn));
+    cg->code = xmalloc(ncode ? ncode * sizeof(Insn) : sizeof(Insn));
     for (i = 0; i < ncode; i++) {
-        unsigned char op;
-        rd_bytes(&r, &op, 1);
-        if (op >= OP__COUNT) {
-            fprintf(stderr, "bfpp: '%s' has unknown opcode %u\n", path, op);
+        Insn *in = &cg->code[i];
+        rd_insn(&r, in);
+        if (in->op >= OP__COUNT) {
+            fprintf(stderr, "bfpp: '%s' has unknown opcode %u\n", path, in->op);
             fclose(r.f);
             exit(1);
         }
-        cg->code[i].op = op;
-        cg->code[i].a = rd_i32(&r);
-        cg->code[i].b = rd_i32(&r);
-        cg->code[i].line = rd_i32(&r);
     }
 
     if (r.pos != r.length || fgetc(r.f) != EOF || ferror(r.f))

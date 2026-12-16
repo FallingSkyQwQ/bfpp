@@ -63,7 +63,7 @@ static Token *tok_at(Parser *P, int off)
     return &P->toks[i];
 }
 
-static Token *cur(Parser *P) { return tok_at(P, 0); }
+static Token *cur(Parser *P) { return &P->toks[P->pos]; }
 static void advance(Parser *P)
 {
     if (P->toks[P->pos].type != T_EOF)
@@ -179,95 +179,42 @@ static Expr *parse_unary(Parser *P)
     return parse_primary(P);
 }
 
-static Expr *parse_mul(Parser *P)
+/* Precedence climbing keeps a single loop over binary operators instead of
+ * one recursive function per precedence level. */
+static int binop_of(TokType t, int *op)
+{
+    switch (t) {
+    case T_OROR: *op = OP_LOR; return 1;
+    case T_ANDAND: *op = OP_LAND; return 2;
+    case T_EQ: *op = OP_EQ; return 3;
+    case T_NE: *op = OP_NE; return 3;
+    case T_LT: *op = OP_LT; return 4;
+    case T_LE: *op = OP_LE; return 4;
+    case T_GT: *op = OP_GT; return 4;
+    case T_GE: *op = OP_GE; return 4;
+    case T_PLUS: *op = OP_ADD; return 5;
+    case T_MINUS: *op = OP_SUB; return 5;
+    case T_STAR: *op = OP_MUL; return 6;
+    case T_SLASH: *op = OP_DIV; return 6;
+    case T_PERCENT: *op = OP_MOD; return 6;
+    default: return 0;
+    }
+}
+
+static Expr *parse_binary(Parser *P, int minprec)
 {
     Expr *l = parse_unary(P);
     for (;;) {
-        int op;
         Token *t = cur(P);
-        if (t->type == T_STAR) op = OP_MUL;
-        else if (t->type == T_SLASH) op = OP_DIV;
-        else if (t->type == T_PERCENT) op = OP_MOD;
-        else break;
+        int op, prec = binop_of(t->type, &op);
+        Expr *e;
+        if (!prec || prec < minprec)
+            break;
         advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
+        e = expr_new(P, E_BIN, t->line);
         e->op = op;
         e->a = l;
-        e->b = parse_unary(P);
-        l = e;
-    }
-    return l;
-}
-
-static Expr *parse_add(Parser *P)
-{
-    Expr *l = parse_mul(P);
-    for (;;) {
-        int op;
-        Token *t = cur(P);
-        if (t->type == T_PLUS) op = OP_ADD;
-        else if (t->type == T_MINUS) op = OP_SUB;
-        else break;
-        advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
-        e->op = op;
-        e->a = l;
-        e->b = parse_mul(P);
-        l = e;
-    }
-    return l;
-}
-
-static Expr *parse_rel(Parser *P)
-{
-    Expr *l = parse_add(P);
-    for (;;) {
-        int op;
-        Token *t = cur(P);
-        if (t->type == T_LT) op = OP_LT;
-        else if (t->type == T_LE) op = OP_LE;
-        else if (t->type == T_GT) op = OP_GT;
-        else if (t->type == T_GE) op = OP_GE;
-        else break;
-        advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
-        e->op = op;
-        e->a = l;
-        e->b = parse_add(P);
-        l = e;
-    }
-    return l;
-}
-
-static Expr *parse_eq(Parser *P)
-{
-    Expr *l = parse_rel(P);
-    for (;;) {
-        int op;
-        Token *t = cur(P);
-        if (t->type == T_EQ) op = OP_EQ;
-        else if (t->type == T_NE) op = OP_NE;
-        else break;
-        advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
-        e->op = op;
-        e->a = l;
-        e->b = parse_rel(P);
-        l = e;
-    }
-    return l;
-}
-
-static Expr *parse_and(Parser *P)
-{
-    Expr *l = parse_eq(P);
-    while (check(P, T_ANDAND)) {
-        Token *t = cur(P);
-        advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
-        e->op = OP_LAND;
-        e->a = l;
-        e->b = parse_eq(P);
+        e->b = parse_binary(P, prec + 1);
         l = e;
     }
     return l;
@@ -275,17 +222,7 @@ static Expr *parse_and(Parser *P)
 
 static Expr *parse_expr(Parser *P)
 {
-    Expr *l = parse_and(P);
-    while (check(P, T_OROR)) {
-        Token *t = cur(P);
-        advance(P);
-        Expr *e = expr_new(P, E_BIN, t->line);
-        e->op = OP_LOR;
-        e->a = l;
-        e->b = parse_and(P);
-        l = e;
-    }
-    return l;
+    return parse_binary(P, 1);
 }
 
 static int assign_op(TokType t)
