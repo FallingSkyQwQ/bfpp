@@ -457,12 +457,12 @@ static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int p
                 if (bin == OP_VSUB) delta = -delta;
                 if (op == OP_LOADL) JIT_BYTES(b, 0x41, 0x80, 0x04, 0x08, (unsigned char)delta);
                 else if (scalar && ca == in->a) {
-                    JIT_BYTES(b, 0x81, 0xc6); jit_u32(b, (uint32_t)delta); /* add esi, delta */
+                    JIT_BYTES(b, 0x40, 0x80, 0xc6, (unsigned char)delta); /* add sil, delta */
                     cdirty = 1;
                 } else if (cacheable) {
                     cache_flush(b, &ca, &cdirty);
                     JIT_BYTES(b, 0x41, 0x0f, 0xb6, 0xb0); jit_u32(b, (uint32_t)in->a);
-                    JIT_BYTES(b, 0x81, 0xc6); jit_u32(b, (uint32_t)delta);
+                    JIT_BYTES(b, 0x40, 0x80, 0xc6, (unsigned char)delta); /* add sil, delta */
                     ca = in->a;
                     cdirty = 1;
                 } else {
@@ -497,7 +497,7 @@ static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int p
                     if (op == OP_LOADL) { block_local(b, in, i); JIT_BYTES(b, 0x41, 0x88, 0x04, 0x08); }
                     else if (scalar) {
                         cache_flush(b, &ca, &cdirty);
-                        JIT_BYTES(b, 0x89, 0xc6); /* mov esi, eax */
+                        JIT_BYTES(b, 0x0f, 0xb6, 0xf0); /* movzx esi, al */
                         ca = in->a;
                         cdirty = 1;
                     } else { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
@@ -539,7 +539,7 @@ static int jit_block(JitBuffer *b, Program *p, const unsigned char *heads, int p
             bs_pop(b, &s);
         } else if (op == OP_STOREG) {
             if (s.regs == 0) block_stack(b, 0, s.depth - s.base);
-            if (scalar && ca == in->a) { JIT_BYTES(b, 0x89, 0xc6); cdirty = 1; } /* mov esi, eax */
+            if (scalar && ca == in->a) { JIT_BYTES(b, 0x0f, 0xb6, 0xf0); cdirty = 1; } /* movzx esi, al */
             else { JIT_BYTES(b, 0x41, 0x88, 0x80); jit_u32(b, (uint32_t)in->a); }
             bs_pop(b, &s);
         } else if (op == OP_STOREL) {
